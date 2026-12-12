@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI Gateway Control Plane</title>
+  <style>
+    :root { --bg: #0f172a; --card: #1e293b; --border: #334155; --text: #f8fafc; --muted: #94a3b8; --accent: #38bdf8; --ok: #22c55e; --warn: #f59e0b; --err: #ef4444; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); display: flex; min-height: 100vh; }
+    aside { width: 220px; background: #0b1120; border-right: 1px solid var(--border); padding: 18px 12px; display: flex; flex-direction: column; gap: 6px; }
+    aside h1 { font-size: 15px; margin: 0 0 14px 8px; color: var(--accent); letter-spacing: 0.5px; }
+    nav button { width: 100%; text-align: left; background: transparent; border: none; color: var(--muted); padding: 9px 12px; border-radius: 6px; cursor: pointer; font-size: 13px; }
+    nav button:hover, nav button.active { background: var(--card); color: var(--text); }
+    main { flex: 1; padding: 24px; overflow-y: auto; }
+    .topbar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; gap: 12px; }
+    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 14px; margin-bottom: 22px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 16px; }
+    .card .label { color: var(--muted); font-size: 12px; }
+    .card .val { font-size: 26px; font-weight: 700; margin-top: 6px; }
+    .panel { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 16px; margin-bottom: 18px; }
+    .panel h2 { margin: 0 0 12px; font-size: 15px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 500; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 99px; font-size: 11px; font-weight: 600; }
+    .badge.ok { background: rgba(34,197,94,0.15); color: var(--ok); }
+    .badge.err { background: rgba(239,68,68,0.15); color: var(--err); }
+    .badge.warn { background: rgba(245,158,11,0.15); color: var(--warn); }
+    input, select, textarea { background: #0f172a; border: 1px solid var(--border); color: var(--text); padding: 7px 10px; border-radius: 6px; font-size: 13px; }
+    textarea { width: 100%; font-family: ui-monospace, SFMono-Regular, monospace; }
+    button.btn { background: var(--accent); color: #0b1120; border: none; padding: 7px 14px; border-radius: 6px; font-weight: 600; cursor: pointer; font-size: 13px; }
+    button.btn.sec { background: #334155; color: var(--text); }
+    button.btn.danger { background: var(--err); color: #fff; }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
+    .hidden { display: none; }
+    pre { background: #0b1120; padding: 12px; border-radius: 6px; overflow-x: auto; font-size: 12px; border: 1px solid var(--border); }
+  </style>
+</head>
+<body>
+  <aside>
+    <h1>AIGW Control Plane</h1>
+    <nav>
+      <button class="active" onclick="showTab('dashboard', this)">总览大盘</button>
+      <button onclick="showTab('nodes', this)">数据面节点 & 修订</button>
+      <button onclick="showTab('teams', this)">团队 & VirtualKey</button>
+      <button onclick="showTab('secrets', this)">密钥托管库 (SDS)</button>
+      <button onclick="showTab('routing', this)">集群 / 池 / 路由</button>
+      <button onclick="showTab('gitops', this)">GitOps YAML</button>
+      <button onclick="showTab('audit', this)">管理审计日志</button>
+    </nav>
+  </aside>
+  <main>
+    <div class="topbar">
+      <div id="authStatus" style="font-size:13px;color:var(--muted)">未认证（开发模式可直接访问）</div>
+      <div class="row" style="margin:0">
+        <input id="loginUser" placeholder="用户名" style="width:120px" />
+        <input id="loginPass" type="password" placeholder="密码" style="width:120px" />
+        <button class="btn" onclick="doLogin()">登录</button>
+        <input id="manualToken" placeholder="或粘贴 Bearer Token" style="width:180px" onchange="setManualToken(this.value)" />
+        <button class="btn sec" onclick="refreshAll()">刷新</button>
+      </div>
+    </div>
+
+    <section id="tab-dashboard">
+      <div class="cards">
+        <div class="card"><div class="label">在线数据面节点</div><div class="val" id="kpiNodes">0</div></div>
+        <div class="card"><div class="label">托管密钥数</div><div class="val" id="kpiSecrets">0</div></div>
+        <div class="card"><div class="label">上游集群数</div><div class="val" id="kpiClusters">0</div></div>
+        <div class="card"><div class="label">配置修订版本</div><div class="val" id="kpiRev">0</div></div>
+      </div>
+      <div class="panel">
+        <h2>快速指引</h2>
+        <p style="color:var(--muted);font-size:13px;line-height:1.6">
+          控制面通过 Envoy v3 SotW ADS (<code>:18010</code>) 向 <code>go-voy</code> 数据面热下发集群、路由、策略与加密密钥。
+          所有密钥在 PostgreSQL 中以单主密钥 AES-256-GCM 密文存储，绝不回显明文。
+        </p>
+      </div>
+    </section>
+
+    <section id="tab-nodes" class="hidden">
+      <div class="panel">
+        <h2>go-voy 数据面节点同步状态</h2>
+        <table><thead><tr><th>Node ID</th><th>Peer 身份</th><th>状态</th><th>TypeURL ACK/NACK</th><th>最近心跳</th></tr></thead><tbody id="tblNodes"></tbody></table>
+      </div>
+      <div class="panel">
+        <h2>配置修订历史 (Revisions)</h2>
+        <table><thead><tr><th>Revision</th><th>来源</th><th>操作人</th><th>摘要</th><th>时间</th><th>操作</th></tr></thead><tbody id="tblRevs"></tbody></table>
+      </div>
+    </section>
+
+    <section id="tab-teams" class="hidden">
+      <div class="panel">
+        <h2>团队与 VirtualKey 签发</h2>
+        <div class="row">
+          <input id="vkTeam" placeholder="team_id (如 team_ai)" />
+          <input id="vkMember" placeholder="member_id (如 alice)" />
+          <input id="vkVerifier" value="sds/vk-hmac-v1" placeholder="HMAC Secret 名" />
+          <input id="vkModels" value="*" placeholder="允许模型 (逗号分隔)" />
+          <button class="btn" onclick="createVK()">签发 VirtualKey</button>
+        </div>
+        <div id="vkOnceBox" class="panel hidden" style="border-color:var(--ok)">
+          <strong>一次性令牌（仅显示一次，请立即复制）：</strong>
+          <pre id="vkOnceToken"></pre>
+        </div>
+        <div class="row">
+          <input id="filterTeam" placeholder="按 team_id 查询 Key" />
+          <button class="btn sec" onclick="loadVKs()">查询 Keys</button>
+        </div>
+        <table><thead><tr><th>Key ID</th><th>团队/成员</th><th>状态</th><th>允许模型</th><th>操作</th></tr></thead><tbody id="tblVKs"></tbody></table>
+      </div>
+    </section>
+
+    <section id="tab-secrets" class="hidden">
+      <div class="panel">
+        <h2>新增 / 轮换密钥（AES-256-GCM 加密落库）</h2>
+        <div class="row">
+          <input id="secName" placeholder="名称 (如 sds/openai-key)" />
+          <select id="secKind"><option value="GENERIC">GENERIC</option><option value="TLS_CERTIFICATE">TLS_CERTIFICATE</option><option value="VALIDATION_CONTEXT">VALIDATION_CONTEXT</option></select>
+          <select id="secPurpose"><option value="PROVIDER_CREDENTIAL">PROVIDER_CREDENTIAL</option><option value="VK_HMAC">VK_HMAC</option><option value="LISTENER_TLS">LISTENER_TLS</option></select>
+          <input id="secValue" type="password" placeholder="密钥明文 (GENERIC)" style="width:240px" />
+          <button class="btn" onclick="putSecret()">加密保存并下发</button>
+        </div>
+        <table><thead><tr><th>名称</th><th>类型</th><th>用途</th><th>版本</th><th>SHA-256 摘要</th><th>证书过期</th></tr></thead><tbody id="tblSecrets"></tbody></table>
+      </div>
+    </section>
+
+    <section id="tab-routing" class="hidden">
+      <div class="panel">
+        <h2>上游集群 (Clusters)</h2>
+        <table><thead><tr><th>名称</th><th>发现类型</th><th>Provider</th><th>Base URL</th><th>API Style</th></tr></thead><tbody id="tblClusters"></tbody></table>
+      </div>
+      <div class="panel">
+        <h2>ProviderPools & Routes</h2>
+        <pre id="routingDump"></pre>
+      </div>
+    </section>
+
+    <section id="tab-gitops" class="hidden">
+      <div class="panel">
+        <h2>声明式 YAML GitOps 工作台</h2>
+        <textarea id="gitopsYAML" rows="12" placeholder="粘贴多文档 YAML (aigw.govoy.io/v1alpha1)..."></textarea>
+        <div class="row" style="margin-top:10px">
+          <button class="btn sec" onclick="gitopsOp('plan')">Dry-Run Plan (Diff)</button>
+          <button class="btn" onclick="gitopsOp('apply')">原子 Apply</button>
+          <button class="btn sec" onclick="exportYAML()">导出当前脱敏 YAML</button>
+        </div>
+        <pre id="gitopsOut"></pre>
+      </div>
+    </section>
+
+    <section id="tab-audit" class="hidden">
+      <div class="panel">
+        <h2>管理操作审计日志</h2>
+        <table><thead><tr><th>ID</th><th>时间</th><th>操作者</th><th>动作</th><th>资源</th><th>结果</th></tr></thead><tbody id="tblAudit"></tbody></table>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    let token = localStorage.getItem('aigw_token') || '';
+    function setManualToken(v) { token = v.trim(); localStorage.setItem('aigw_token', token); refreshAll(); }
+    function headers() { const h = {'Content-Type':'application/json'}; if (token) h['Authorization'] = 'Bearer ' + token; return h; }
+    async function api(method, path, body) {
+      const r = await fetch(path, { method, headers: headers(), body: body ? JSON.stringify(body) : undefined });
+      const text = await r.text();
+      if (!r.ok) throw new Error(text || ('HTTP ' + r.status));
+      return text ? JSON.parse(text) : null;
+    }
+    function showTab(id, btn) {
+      document.querySelectorAll('main section').forEach(s => s.classList.add('hidden'));
+      document.getElementById('tab-' + id).classList.remove('hidden');
+      document.querySelectorAll('nav button').forEach(b => b.classList.remove('active'));
+      if (btn) btn.classList.add('active');
+    }
+    async function doLogin() {
+      try {
+        const res = await api('POST', '/api/v1/auth/login', {
+          username: document.getElementById('loginUser').value,
+          password: document.getElementById('loginPass').value
+        });
+        token = res.access_token;
+        localStorage.setItem('aigw_token', token);
+        document.getElementById('authStatus').textContent = '已登录: ' + res.user.username;
+        refreshAll();
+      } catch (e) { alert('登录失败: ' + e.message); }
+    }
+    async function refreshAll() {
+      try {
+        const [nodes, secrets, clusters, revs, pools, routes, audits] = await Promise.all([
+          api('GET', '/api/v1/nodes').catch(()=>[]),
+          api('GET', '/api/v1/secrets').catch(()=>[]),
+          api('GET', '/api/v1/clusters').catch(()=>[]),
+          api('GET', '/api/v1/revisions').catch(()=>[]),
+          api('GET', '/api/v1/provider-pools').catch(()=>[]),
+          api('GET', '/api/v1/routes').catch(()=>[]),
+          api('GET', '/api/v1/audit-logs').catch(()=>[])
+        ]);
+        document.getElementById('kpiNodes').textContent = (nodes||[]).filter(n=>n.connected).length;
+        document.getElementById('kpiSecrets').textContent = (secrets||[]).length;
+        document.getElementById('kpiClusters').textContent = (clusters||[]).length;
+        document.getElementById('kpiRev').textContent = (revs && revs[0]) ? revs[0].revision : 0;
+
+        document.getElementById('tblNodes').innerHTML = (nodes||[]).map(n => `<tr>
+          <td>${n.node_id}</td><td>${n.peer_identity||'-'}</td>
+          <td><span class="badge ${n.connected?'ok':'err'}">${n.connected?'ONLINE':'OFFLINE'}</span></td>
+          <td><pre style="margin:0;padding:4px">${JSON.stringify(n.type_states||{})}</pre></td>
+          <td>${n.last_seen_at||''}</td></tr>`).join('');
+        document.getElementById('tblRevs').innerHTML = (revs||[]).map(r => `<tr>
+          <td>#${r.revision}</td><td>${r.source}</td><td>${r.actor}</td><td>${r.summary}</td><td>${r.created_at}</td>
+          <td><button class="btn sec" onclick="rollback(${r.revision})">回滚</button></td></tr>`).join('');
+        document.getElementById('tblSecrets').innerHTML = (secrets||[]).map(s => `<tr>
+          <td>${s.name}</td><td>${s.kind}</td><td>${s.purpose}</td><td>v${s.active_version}</td>
+          <td><code>${(s.payload_sha256||'').slice(0,12)}...</code></td><td>${s.cert_not_after||'-'}</td></tr>`).join('');
+        document.getElementById('tblClusters').innerHTML = (clusters||[]).map(c => `<tr>
+          <td>${c.name}</td><td>${c.discovery_type}</td><td>${c.ai_provider||'-'}</td><td>${c.ai_base_url||'-'}</td><td>${c.ai_api_style||'-'}</td></tr>`).join('');
+        document.getElementById('routingDump').textContent = JSON.stringify({ provider_pools: pools, routes: routes }, null, 2);
+        document.getElementById('tblAudit').innerHTML = (audits||[]).map(a => `<tr>
+          <td>${a.audit_id}</td><td>${a.occurred_at}</td><td>${a.actor_user_id}</td><td>${a.action}</td>
+          <td>${a.resource_type}:${a.resource_id}</td><td><span class="badge ok">${a.result}</span></td></tr>`).join('');
+      } catch (e) { console.error(e); }
+    }
+    async function putSecret() {
+      try {
+        await api('POST', '/api/v1/secrets', {
+          name: document.getElementById('secName').value,
+          kind: document.getElementById('secKind').value,
+          purpose: document.getElementById('secPurpose').value,
+          value: document.getElementById('secValue').value
+        });
+        document.getElementById('secValue').value = '';
+        refreshAll();
+      } catch (e) { alert(e.message); }
+    }
+    async function createVK() {
+      try {
+        const team = document.getElementById('vkTeam').value;
+        const res = await api('POST', `/api/v1/teams/${team}/virtual-keys`, {
+          member_id: document.getElementById('vkMember').value,
+          verifier_secret_name: document.getElementById('vkVerifier').value,
+          allowed_models: document.getElementById('vkModels').value.split(',').map(x=>x.trim()).filter(Boolean),
+          allowed_routes: ['*']
+        });
+        document.getElementById('vkOnceBox').classList.remove('hidden');
+        document.getElementById('vkOnceToken').textContent = res.token;
+        document.getElementById('filterTeam').value = team;
+        loadVKs();
+      } catch (e) { alert(e.message); }
+    }
+    async function loadVKs() {
+      const team = document.getElementById('filterTeam').value;
+      if (!team) return;
+      const items = await api('GET', `/api/v1/teams/${team}/virtual-keys`);
+      document.getElementById('tblVKs').innerHTML = (items||[]).map(v => `<tr>
+        <td>${v.key_id}</td><td>${v.team_id}/${v.member_id}</td>
+        <td><span class="badge ${v.status==='STATUS_ACTIVE'?'ok':'warn'}">${v.status}</span></td>
+        <td>${(v.allowed_models||[]).join(', ')}</td>
+        <td><button class="btn sec" onclick="toggleVK('${v.team_id}','${v.key_id}','${v.status}')">${v.status==='STATUS_ACTIVE'?'禁用':'启用'}</button></td></tr>`).join('');
+    }
+    async function toggleVK(team, id, cur) {
+      await api('PATCH', `/api/v1/teams/${team}/virtual-keys/${id}`, { status: cur === 'STATUS_ACTIVE' ? 'STATUS_DISABLED' : 'STATUS_ACTIVE' });
+      loadVKs();
+    }
+    async function rollback(rev) {
+      if (!confirm('确认回滚至修订版本 #' + rev + '？')) return;
+      await api('POST', `/api/v1/revisions/${rev}/rollback`, {});
+      refreshAll();
+    }
+    async function gitopsOp(op) {
+      try {
+        const res = await api('POST', '/api/v1/gitops/' + op, { yaml: document.getElementById('gitopsYAML').value, source_ref: 'web-ui' });
+        document.getElementById('gitopsOut').textContent = JSON.stringify(res, null, 2);
+        refreshAll();
+      } catch (e) { document.getElementById('gitopsOut').textContent = 'Error: ' + e.message; }
+    }
+    async function exportYAML() {
+      const r = await fetch('/api/v1/gitops/export', { headers: headers() });
+      document.getElementById('gitopsYAML').value = await r.text();
+    }
+    refreshAll();
+  </script>
+</body>
+</html>

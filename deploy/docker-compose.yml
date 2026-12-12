@@ -1,0 +1,60 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${PG_USER:-aigw}
+      POSTGRES_PASSWORD: ${PG_PASSWORD:-aigw_dev_pass}
+      POSTGRES_DB: ${PG_DB:-aigw_cp}
+    ports: ["5432:5432"]
+    volumes: ["pg_cp_data:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PG_USER:-aigw} -d ${PG_DB:-aigw_cp}"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports: ["6379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  control-plane:
+    build:
+      context: ../..
+      dockerfile: aigw-control-plane/deploy/Dockerfile
+    command: ["-c", "/etc/aigw/control-plane.yaml"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      AIGW_POSTGRES_DSN: ${AIGW_POSTGRES_DSN:-postgres://aigw:aigw_dev_pass@postgres:5432/aigw_cp?sslmode=disable}
+      AIGW_MASTER_KEY: ${AIGW_MASTER_KEY:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}
+    volumes:
+      - ../configs/control-plane.yaml:/etc/aigw/control-plane.yaml:ro
+    ports: ["18010:18010", "18080:18080"]
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/aigw-control-plane", "-healthcheck", "http://127.0.0.1:18080/readyz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  govoy:
+    build:
+      context: ../../go-voy
+      dockerfile: deploy/Dockerfile.govoy
+    command: ["-c", "/etc/govoy/bootstrap.yaml"]
+    depends_on:
+      redis:
+        condition: service_healthy
+      control-plane:
+        condition: service_healthy
+    volumes:
+      - ../../go-voy/configs/aigw-m6-bootstrap.yaml:/etc/govoy/bootstrap.yaml:ro
+    ports: ["10080:10080", "10443:10443", "9901:9901"]
+
+volumes:
+  pg_cp_data:

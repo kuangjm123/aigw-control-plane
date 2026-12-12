@@ -1,0 +1,40 @@
+instance_id: cp-node-01
+components:
+  - api
+  - ads
+
+server:
+  ads_address: 0.0.0.0:18010
+  http_address: 0.0.0.0:18080
+  compile_debounce: 150ms
+  reconcile_poll_interval: 15s
+
+storage:
+  postgres:
+    dsn_env: AIGW_POSTGRES_DSN
+    auto_migrate: true
+    require: false # 生产环境设为 true；配置了 DSN 但连不上时强制 Fail-Fast
+    max_open_conns: 50
+    max_idle_conns: 15
+    conn_max_lifetime: 30m
+    ping_timeout: 5s
+
+crypto:
+  active_key_id: v1
+  # 生产环境取消注释并通过环境变量或只读文件注入 32-byte AES-256 主密钥：
+  # master_keys:
+  #   v1:
+  #     env: AIGW_MASTER_KEY
+
+auth:
+  admin_token_env: AIGW_ADMIN_TOKEN
+  allow_insecure_dev: true # 生产环境设为 false 并设置 AIGW_ADMIN_TOKEN
+
+security:
+  allowed_provider_domains:
+    - api.openai.com
+    - "*.openai.azure.com"
+    - api.anthropic.com
+  block_private_ips: true
+  max_fallback_attempts: 5
+  max_retry_after: 5s

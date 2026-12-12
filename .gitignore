@@ -1,0 +1,22 @@
+# Binaries
+/bin/
+*.exe
+*.out
+*.err
+*.test
+*.prof
+
+# Logs
+/logs/
+
+# IDE
+.idea/
+.vscode/
+
+# Web toolchain (in case one is added later)
+node_modules/
+dist/
+
+# Local overrides / secrets
+*.local.yaml
+.env

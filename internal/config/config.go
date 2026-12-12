@@ -1,0 +1,182 @@
+// Package config loads and validates configuration for aigw-control-plane.
+package config
+
+import (
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+
+	"go-voy/pkg/aigw"
+)
+
+// Config configures the aigw-control-plane server.
+type Config struct {
+	InstanceID string   `yaml:"instance_id"`
+	Components []string `yaml:"components"`
+
+	Server struct {
+		ADSAddress            string `yaml:"ads_address"`
+		HTTPAddress           string `yaml:"http_address"`
+		CompileDebounce       string `yaml:"compile_debounce"`
+		ReconcilePollInterval string `yaml:"reconcile_poll_interval"`
+	} `yaml:"server"`
+
+	Storage struct {
+		Postgres struct {
+			DSNEnv          string `yaml:"dsn_env"`
+			AutoMigrate     *bool  `yaml:"auto_migrate"`
+			Require         bool   `yaml:"require"`
+			MaxOpenConns    int    `yaml:"max_open_conns"`
+			MaxIdleConns    int    `yaml:"max_idle_conns"`
+			ConnMaxLifetime string `yaml:"conn_max_lifetime"`
+			PingTimeout     string `yaml:"ping_timeout"`
+		} `yaml:"postgres"`
+	} `yaml:"storage"`
+
+	Crypto struct {
+		ActiveKeyID string                  `yaml:"active_key_id"`
+		MasterKeys  map[string]MasterKeyRef `yaml:"master_keys"`
+	} `yaml:"crypto"`
+
+	Auth struct {
+		AdminTokenEnv    string `yaml:"admin_token_env"`
+		AllowInsecureDev bool   `yaml:"allow_insecure_dev"`
+	} `yaml:"auth"`
+
+	GRPCTLS *struct {
+		CAFile                   string `yaml:"ca_file"`
+		CertFile                 string `yaml:"cert_file"`
+		KeyFile                  string `yaml:"key_file"`
+		RequireClientCertificate bool   `yaml:"require_client_certificate"`
+	} `yaml:"grpc_tls"`
+
+	Security struct {
+		AllowedProviderDomains []string `yaml:"allowed_provider_domains"`
+		BlockPrivateIPs        bool     `yaml:"block_private_ips"`
+		MaxFallbackAttempts    int      `yaml:"max_fallback_attempts"`
+		MaxRetryAfter          string   `yaml:"max_retry_after"`
+	} `yaml:"security"`
+}
+
+// MasterKeyRef locates one 32-byte AES-256-GCM master key.
+type MasterKeyRef struct {
+	Env  string `yaml:"env"`
+	File string `yaml:"file"`
+}
+
+// ApplyDefaults populates zero fields with sensible defaults.
+func (c *Config) ApplyDefaults() {
+	if c == nil {
+		return
+	}
+	if c.InstanceID == "" {
+		host, _ := os.Hostname()
+		if host == "" {
+			host = "cp-node-01"
+		}
+		c.InstanceID = host
+	}
+	if len(c.Components) == 0 {
+		c.Components = []string{"api", "ads"}
+	}
+	if c.Server.ADSAddress == "" {
+		c.Server.ADSAddress = "0.0.0.0:18010"
+	}
+	if c.Server.HTTPAddress == "" {
+		c.Server.HTTPAddress = "0.0.0.0:18080"
+	}
+	if c.Server.CompileDebounce == "" {
+		c.Server.CompileDebounce = "150ms"
+	}
+	if c.Server.ReconcilePollInterval == "" {
+		c.Server.ReconcilePollInterval = "15s"
+	}
+	if c.Storage.Postgres.DSNEnv == "" {
+		c.Storage.Postgres.DSNEnv = "AIGW_POSTGRES_DSN"
+	}
+	if c.Storage.Postgres.MaxOpenConns <= 0 {
+		c.Storage.Postgres.MaxOpenConns = 50
+	}
+	if c.Storage.Postgres.MaxIdleConns <= 0 {
+		c.Storage.Postgres.MaxIdleConns = 15
+	}
+	if c.Storage.Postgres.ConnMaxLifetime == "" {
+		c.Storage.Postgres.ConnMaxLifetime = "30m"
+	}
+	if c.Storage.Postgres.PingTimeout == "" {
+		c.Storage.Postgres.PingTimeout = "5s"
+	}
+	if c.Crypto.ActiveKeyID == "" {
+		c.Crypto.ActiveKeyID = "v1"
+	}
+	if c.Auth.AdminTokenEnv == "" {
+		c.Auth.AdminTokenEnv = "AIGW_ADMIN_TOKEN"
+	}
+	if c.Security.MaxFallbackAttempts <= 0 {
+		c.Security.MaxFallbackAttempts = 5
+	}
+	if c.Security.MaxRetryAfter == "" {
+		c.Security.MaxRetryAfter = "5s"
+	}
+}
+
+// PostgresAutoMigrate reports whether DDL migration runs on startup (defaults true).
+func (c *Config) PostgresAutoMigrate() bool {
+	if c == nil || c.Storage.Postgres.AutoMigrate == nil {
+		return true
+	}
+	return *c.Storage.Postgres.AutoMigrate
+}
+
+// HasComponent checks whether the named component is enabled.
+func (c *Config) HasComponent(name string) bool {
+	for _, comp := range c.Components {
+		if strings.EqualFold(strings.TrimSpace(comp), name) {
+			return true
+		}
+	}
+	return false
+}
+
+// BaseURLPolicy returns the SSRF validation policy for provider base_url and endpoints.
+func (c *Config) BaseURLPolicy() aigw.BaseURLPolicy {
+	return aigw.BaseURLPolicy{
+		AllowedDomains:  append([]string(nil), c.Security.AllowedProviderDomains...),
+		BlockPrivateIPs: c.Security.BlockPrivateIPs,
+	}
+}
+
+// CompileDebounceDuration parses Server.CompileDebounce with a safe default.
+func (c *Config) CompileDebounceDuration() time.Duration {
+	d, err := time.ParseDuration(c.Server.CompileDebounce)
+	if err != nil || d <= 0 {
+		return 150 * time.Millisecond
+	}
+	return d
+}
+
+// ReconcilePollDuration parses Server.ReconcilePollInterval with a safe default.
+func (c *Config) ReconcilePollDuration() time.Duration {
+	d, err := time.ParseDuration(c.Server.ReconcilePollInterval)
+	if err != nil || d <= 0 {
+		return 15 * time.Second
+	}
+	return d
+}
+
+// Load reads and applies defaults to a YAML control-plane configuration file.
+func Load(path string) (*Config, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read config %q: %w", path, err)
+	}
+	var cfg Config
+	if err := yaml.Unmarshal(b, &cfg); err != nil {
+		return nil, fmt.Errorf("decode config %q: %w", path, err)
+	}
+	cfg.ApplyDefaults()
+	return &cfg, nil
+}
