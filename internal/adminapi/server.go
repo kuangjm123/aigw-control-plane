@@ -11,11 +11,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"aigw-control-plane/internal/auth"
+	"aigw-control-plane/internal/crd"
 	"aigw-control-plane/internal/crypto"
 	"aigw-control-plane/internal/domain"
 	"aigw-control-plane/internal/gitops"
@@ -36,6 +38,8 @@ type Options struct {
 	DB               *sql.DB // optional; checked in /readyz when non-nil
 	AdminToken       string
 	AllowInsecureDev bool
+	K8sMode          bool
+	GatewayPods      *crd.GatewayPodStore // non-nil only in k8s mode
 }
 
 // Server serves REST management endpoints and operational probes.
@@ -113,10 +117,12 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("DELETE /api/v1/node-grants/{grant_id}", s.auth(s.handleDeleteNodeGrant))
 
 	s.mux.HandleFunc("GET /api/v1/nodes", s.auth(s.handleListNodes))
+	s.mux.HandleFunc("GET /api/v1/dataplanes", s.auth(s.handleListDataPlanes))
 	s.mux.HandleFunc("GET /api/v1/revisions", s.auth(s.handleListRevisions))
 	s.mux.HandleFunc("POST /api/v1/revisions/{rev}/rollback", s.auth(s.handleRollbackRevision))
 
 	// AuthN, Users, Tokens & Audit (C3)
+	s.mux.HandleFunc("POST /api/v1/auth/register", s.handleRegister)
 	s.mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
 	s.mux.HandleFunc("GET /api/v1/auth/me", s.auth(s.handleMe))
 	s.mux.HandleFunc("GET /api/v1/auth/tokens", s.auth(s.handleListTokens))
@@ -277,21 +283,44 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 // --- Teams & Members ---
 
 func (s *Server) handleListTeams(w http.ResponseWriter, r *http.Request) {
+	p := principalFromReq(r)
+	if p == nil {
+		writeErr(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
 	items, err := s.opts.Store.ListTeams(r.Context())
 	if err != nil {
 		writeStoreErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, items)
+	if p.IsPlatformAdmin {
+		writeJSON(w, http.StatusOK, items)
+		return
+	}
+	var filtered []domain.Team
+	for _, t := range items {
+		if _, ok := p.TeamRoles[t.TeamID]; ok {
+			filtered = append(filtered, t)
+		}
+	}
+	writeJSON(w, http.StatusOK, filtered)
 }
 
 func (s *Server) handlePutTeam(w http.ResponseWriter, r *http.Request) {
+	teamID := r.PathValue("team_id")
+	if _, err := s.opts.Store.GetTeam(r.Context(), teamID); err == nil {
+		if _, ok := requireTeamAccess(w, r, teamID, "ROLE_OWNER"); !ok {
+			return
+		}
+	} else if _, ok := requirePlatformAdmin(w, r); !ok {
+		return
+	}
 	var t domain.Team
 	if err := decodeJSON(r, &t); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
-	t.TeamID = r.PathValue("team_id")
+	t.TeamID = teamID
 	if t.Status == "" {
 		t.Status = "ACTIVE"
 	}
@@ -299,24 +328,34 @@ func (s *Server) handlePutTeam(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnprocessableEntity, "validation_error", err.Error())
 		return
 	}
-	saved, err := s.opts.Store.UpsertTeam(r.Context(), t, "admin")
+	saved, err := s.opts.Store.UpsertTeam(r.Context(), t, actorName(r))
 	if err != nil {
 		writeStoreErr(w, err)
 		return
 	}
+	s.recordAudit(r, teamID, "team.upsert", "team", teamID, "SUCCESS")
 	writeJSON(w, http.StatusOK, saved)
 }
 
 func (s *Server) handleDeleteTeam(w http.ResponseWriter, r *http.Request) {
-	if err := s.opts.Store.DeleteTeam(r.Context(), r.PathValue("team_id"), "admin"); err != nil {
+	if _, ok := requirePlatformAdmin(w, r); !ok {
+		return
+	}
+	teamID := r.PathValue("team_id")
+	if err := s.opts.Store.DeleteTeam(r.Context(), teamID, actorName(r)); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
+	s.recordAudit(r, teamID, "team.delete", "team", teamID, "SUCCESS")
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleListMembers(w http.ResponseWriter, r *http.Request) {
-	items, err := s.opts.Store.ListTeamMembers(r.Context(), r.PathValue("team_id"))
+	teamID := r.PathValue("team_id")
+	if _, ok := requireTeamAccess(w, r, teamID); !ok {
+		return
+	}
+	items, err := s.opts.Store.ListTeamMembers(r.Context(), teamID)
 	if err != nil {
 		writeStoreErr(w, err)
 		return
@@ -325,13 +364,22 @@ func (s *Server) handleListMembers(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePutMember(w http.ResponseWriter, r *http.Request) {
+	teamID := r.PathValue("team_id")
+	p, ok := requireTeamAccess(w, r, teamID, "ROLE_OWNER", "ROLE_ADMIN")
+	if !ok {
+		return
+	}
 	var m domain.TeamMember
 	if err := decodeJSON(r, &m); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
-	m.TeamID = r.PathValue("team_id")
+	m.TeamID = teamID
 	m.MemberID = r.PathValue("member_id")
+	if !p.IsPlatformAdmin && p.TeamRoles[teamID] == "ROLE_ADMIN" && m.Role == "ROLE_OWNER" {
+		writeErr(w, http.StatusForbidden, "forbidden", "team admin cannot grant ROLE_OWNER")
+		return
+	}
 	if m.Status == "" {
 		m.Status = "STATUS_ACTIVE"
 	}
@@ -339,19 +387,26 @@ func (s *Server) handlePutMember(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnprocessableEntity, "validation_error", err.Error())
 		return
 	}
-	saved, err := s.opts.Store.UpsertTeamMember(r.Context(), m, "admin")
+	saved, err := s.opts.Store.UpsertTeamMember(r.Context(), m, actorName(r))
 	if err != nil {
 		writeStoreErr(w, err)
 		return
 	}
+	s.recordAudit(r, teamID, "team_member.upsert", "team_member", m.MemberID, "SUCCESS")
 	writeJSON(w, http.StatusOK, saved)
 }
 
 func (s *Server) handleDeleteMember(w http.ResponseWriter, r *http.Request) {
-	if err := s.opts.Store.DeleteTeamMember(r.Context(), r.PathValue("team_id"), r.PathValue("member_id"), "admin"); err != nil {
+	teamID := r.PathValue("team_id")
+	if _, ok := requireTeamAccess(w, r, teamID, "ROLE_OWNER", "ROLE_ADMIN"); !ok {
+		return
+	}
+	memberID := r.PathValue("member_id")
+	if err := s.opts.Store.DeleteTeamMember(r.Context(), teamID, memberID, actorName(r)); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
+	s.recordAudit(r, teamID, "team_member.delete", "team_member", memberID, "SUCCESS")
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -367,19 +422,59 @@ type createVKRequest struct {
 	QuotaPolicy        string   `json:"quota_policy"`
 }
 
+func (s *Server) isSelfMember(ctx context.Context, p *auth.Principal, teamID, memberID string) bool {
+	if p == nil {
+		return false
+	}
+	members, err := s.opts.Store.ListTeamMembers(ctx, teamID)
+	if err != nil {
+		return false
+	}
+	for _, m := range members {
+		if m.MemberID == memberID && (m.UserID == p.UserID || m.MemberID == p.Username) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) handleListVirtualKeys(w http.ResponseWriter, r *http.Request) {
-	items, err := s.opts.Store.ListVirtualKeys(r.Context(), r.PathValue("team_id"))
+	teamID := r.PathValue("team_id")
+	p, ok := requireTeamAccess(w, r, teamID)
+	if !ok {
+		return
+	}
+	items, err := s.opts.Store.ListVirtualKeys(r.Context(), teamID)
 	if err != nil {
 		writeStoreErr(w, err)
+		return
+	}
+	if !p.IsPlatformAdmin && p.TeamRoles[teamID] == "ROLE_MEMBER" {
+		var mine []domain.VirtualKey
+		for _, vk := range items {
+			if s.isSelfMember(r.Context(), p, teamID, vk.MemberID) {
+				mine = append(mine, vk)
+			}
+		}
+		writeJSON(w, http.StatusOK, mine)
 		return
 	}
 	writeJSON(w, http.StatusOK, items)
 }
 
 func (s *Server) handleCreateVirtualKey(w http.ResponseWriter, r *http.Request) {
+	teamID := r.PathValue("team_id")
+	p, ok := requireTeamAccess(w, r, teamID, "ROLE_OWNER", "ROLE_ADMIN", "ROLE_MEMBER")
+	if !ok {
+		return
+	}
 	var req createVKRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	if !p.IsPlatformAdmin && p.TeamRoles[teamID] == "ROLE_MEMBER" && !s.isSelfMember(r.Context(), p, teamID, req.MemberID) {
+		writeErr(w, http.StatusForbidden, "forbidden", "ROLE_MEMBER can only create virtual keys for themselves")
 		return
 	}
 	hmacKey, err := s.decryptGenericSecret(r.Context(), req.VerifierSecretName)
@@ -395,7 +490,7 @@ func (s *Server) handleCreateVirtualKey(w http.ResponseWriter, r *http.Request) 
 	vk := domain.VirtualKey{
 		KeyID:              keyID,
 		DisplayName:        req.DisplayName,
-		TeamID:             r.PathValue("team_id"),
+		TeamID:             teamID,
 		MemberID:           req.MemberID,
 		Status:             "STATUS_ACTIVE",
 		VerifierAlgorithm:  "ALGORITHM_HMAC_SHA256",
@@ -431,13 +526,22 @@ type patchVKRequest struct {
 }
 
 func (s *Server) handlePatchVirtualKey(w http.ResponseWriter, r *http.Request) {
+	teamID := r.PathValue("team_id")
+	p, ok := requireTeamAccess(w, r, teamID, "ROLE_OWNER", "ROLE_ADMIN", "ROLE_MEMBER")
+	if !ok {
+		return
+	}
 	vk, err := s.opts.Store.GetVirtualKey(r.Context(), r.PathValue("key_id"))
 	if err != nil {
 		writeStoreErr(w, err)
 		return
 	}
-	if vk.TeamID != r.PathValue("team_id") {
+	if vk.TeamID != teamID {
 		writeErr(w, http.StatusNotFound, "not_found", "virtual key not found in team")
+		return
+	}
+	if !p.IsPlatformAdmin && p.TeamRoles[teamID] == "ROLE_MEMBER" && !s.isSelfMember(r.Context(), p, teamID, vk.MemberID) {
+		writeErr(w, http.StatusForbidden, "forbidden", "ROLE_MEMBER can only modify their own virtual keys")
 		return
 	}
 	var req patchVKRequest
@@ -467,22 +571,32 @@ func (s *Server) handlePatchVirtualKey(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnprocessableEntity, "validation_error", err.Error())
 		return
 	}
-	saved, err := s.opts.Store.UpsertVirtualKey(r.Context(), *vk, "admin")
+	saved, err := s.opts.Store.UpsertVirtualKey(r.Context(), *vk, actorName(r))
 	if err != nil {
 		writeStoreErr(w, err)
 		return
 	}
+	s.recordAudit(r, teamID, "virtual_key.patch", "virtual_key", vk.KeyID, "SUCCESS")
 	writeJSON(w, http.StatusOK, saved)
 }
 
 func (s *Server) handleRotateVirtualKey(w http.ResponseWriter, r *http.Request) {
+	teamID := r.PathValue("team_id")
+	p, ok := requireTeamAccess(w, r, teamID, "ROLE_OWNER", "ROLE_ADMIN", "ROLE_MEMBER")
+	if !ok {
+		return
+	}
 	vk, err := s.opts.Store.GetVirtualKey(r.Context(), r.PathValue("key_id"))
 	if err != nil {
 		writeStoreErr(w, err)
 		return
 	}
-	if vk.TeamID != r.PathValue("team_id") {
+	if vk.TeamID != teamID {
 		writeErr(w, http.StatusNotFound, "not_found", "virtual key not found in team")
+		return
+	}
+	if !p.IsPlatformAdmin && p.TeamRoles[teamID] == "ROLE_MEMBER" && !s.isSelfMember(r.Context(), p, teamID, vk.MemberID) {
+		writeErr(w, http.StatusForbidden, "forbidden", "ROLE_MEMBER can only rotate their own virtual keys")
 		return
 	}
 	hmacKey, err := s.decryptGenericSecret(r.Context(), vk.VerifierSecretName)
@@ -498,28 +612,39 @@ func (s *Server) handleRotateVirtualKey(w http.ResponseWriter, r *http.Request) 
 	vk.VerifierVersion++
 	vk.VerifierDigest = crypto.ComputeVirtualKeyDigest(hmacKey, rawToken)
 	vk.Token = rawToken
-	saved, err := s.opts.Store.UpsertVirtualKey(r.Context(), *vk, "admin")
+	saved, err := s.opts.Store.UpsertVirtualKey(r.Context(), *vk, actorName(r))
 	if err != nil {
 		writeStoreErr(w, err)
 		return
 	}
+	s.recordAudit(r, teamID, "virtual_key.rotate", "virtual_key", vk.KeyID, "SUCCESS")
 	writeJSON(w, http.StatusOK, saved)
 }
 
 func (s *Server) handleDeleteVirtualKey(w http.ResponseWriter, r *http.Request) {
+	teamID := r.PathValue("team_id")
+	p, ok := requireTeamAccess(w, r, teamID, "ROLE_OWNER", "ROLE_ADMIN", "ROLE_MEMBER")
+	if !ok {
+		return
+	}
 	vk, err := s.opts.Store.GetVirtualKey(r.Context(), r.PathValue("key_id"))
 	if err != nil {
 		writeStoreErr(w, err)
 		return
 	}
-	if vk.TeamID != r.PathValue("team_id") {
+	if vk.TeamID != teamID {
 		writeErr(w, http.StatusNotFound, "not_found", "virtual key not found in team")
 		return
 	}
-	if err := s.opts.Store.DeleteVirtualKey(r.Context(), vk.KeyID, "admin"); err != nil {
+	if !p.IsPlatformAdmin && p.TeamRoles[teamID] == "ROLE_MEMBER" && !s.isSelfMember(r.Context(), p, teamID, vk.MemberID) {
+		writeErr(w, http.StatusForbidden, "forbidden", "ROLE_MEMBER can only delete their own virtual keys")
+		return
+	}
+	if err := s.opts.Store.DeleteVirtualKey(r.Context(), vk.KeyID, actorName(r)); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
+	s.recordAudit(r, teamID, "virtual_key.delete", "virtual_key", vk.KeyID, "SUCCESS")
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -538,6 +663,9 @@ type putSecretRequest struct {
 }
 
 func (s *Server) handleListSecrets(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requirePlatformAdmin(w, r); !ok {
+		return
+	}
 	items, err := s.opts.Store.ListSecrets(r.Context())
 	if err != nil {
 		writeStoreErr(w, err)
@@ -547,6 +675,9 @@ func (s *Server) handleListSecrets(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePutSecret(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requirePlatformAdmin(w, r); !ok {
+		return
+	}
 	var req putSecretRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_json", err.Error())
@@ -634,15 +765,19 @@ func (s *Server) handlePutSecret(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteSecret(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requirePlatformAdmin(w, r); !ok {
+		return
+	}
 	name := r.PathValue("name")
 	if err := s.opts.Validator.CheckDeleteSecret(r.Context(), name); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
-	if err := s.opts.Store.DeleteSecret(r.Context(), name, "admin"); err != nil {
+	if err := s.opts.Store.DeleteSecret(r.Context(), name, actorName(r)); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
+	s.recordAudit(r, "", "secret.delete", "secret", name, "SUCCESS")
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -658,6 +793,9 @@ func (s *Server) handleListClusters(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePutCluster(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requirePlatformAdmin(w, r); !ok {
+		return
+	}
 	var c domain.Cluster
 	if err := decodeJSON(r, &c); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_json", err.Error())
@@ -683,15 +821,19 @@ func (s *Server) handlePutCluster(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteCluster(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requirePlatformAdmin(w, r); !ok {
+		return
+	}
 	name := r.PathValue("name")
 	if err := s.opts.Validator.CheckDeleteCluster(r.Context(), name); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
-	if err := s.opts.Store.DeleteCluster(r.Context(), name, "admin"); err != nil {
+	if err := s.opts.Store.DeleteCluster(r.Context(), name, actorName(r)); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
+	s.recordAudit(r, "", "cluster.delete", "cluster", name, "SUCCESS")
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -707,6 +849,9 @@ func (s *Server) handleListPools(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePutPool(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requirePlatformAdmin(w, r); !ok {
+		return
+	}
 	var p domain.ProviderPool
 	if err := decodeJSON(r, &p); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_json", err.Error())
@@ -726,15 +871,19 @@ func (s *Server) handlePutPool(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeletePool(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requirePlatformAdmin(w, r); !ok {
+		return
+	}
 	name := r.PathValue("name")
 	if err := s.opts.Validator.CheckDeletePool(r.Context(), name); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
-	if err := s.opts.Store.DeleteProviderPool(r.Context(), name, "admin"); err != nil {
+	if err := s.opts.Store.DeleteProviderPool(r.Context(), name, actorName(r)); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
+	s.recordAudit(r, "", "pool.delete", "provider_pool", name, "SUCCESS")
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -750,6 +899,9 @@ func (s *Server) handleListFallbacks(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePutFallback(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requirePlatformAdmin(w, r); !ok {
+		return
+	}
 	var f domain.FallbackPolicy
 	if err := decodeJSON(r, &f); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_json", err.Error())
@@ -769,7 +921,10 @@ func (s *Server) handlePutFallback(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteFallback(w http.ResponseWriter, r *http.Request) {
-	if err := s.opts.Store.DeleteFallbackPolicy(r.Context(), r.PathValue("name"), "admin"); err != nil {
+	if _, ok := requirePlatformAdmin(w, r); !ok {
+		return
+	}
+	if err := s.opts.Store.DeleteFallbackPolicy(r.Context(), r.PathValue("name"), actorName(r)); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
@@ -788,6 +943,9 @@ func (s *Server) handleListRateLimits(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePutRateLimit(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requirePlatformAdmin(w, r); !ok {
+		return
+	}
 	var rl domain.RateLimitPolicy
 	if err := decodeJSON(r, &rl); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_json", err.Error())
@@ -807,7 +965,10 @@ func (s *Server) handlePutRateLimit(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteRateLimit(w http.ResponseWriter, r *http.Request) {
-	if err := s.opts.Store.DeleteRateLimitPolicy(r.Context(), r.PathValue("name"), "admin"); err != nil {
+	if _, ok := requirePlatformAdmin(w, r); !ok {
+		return
+	}
+	if err := s.opts.Store.DeleteRateLimitPolicy(r.Context(), r.PathValue("name"), actorName(r)); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
@@ -824,6 +985,9 @@ func (s *Server) handleListQuotas(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePutQuota(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requirePlatformAdmin(w, r); !ok {
+		return
+	}
 	var qp domain.QuotaPolicy
 	if err := decodeJSON(r, &qp); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_json", err.Error())
@@ -843,7 +1007,10 @@ func (s *Server) handlePutQuota(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteQuota(w http.ResponseWriter, r *http.Request) {
-	if err := s.opts.Store.DeleteQuotaPolicy(r.Context(), r.PathValue("name"), "admin"); err != nil {
+	if _, ok := requirePlatformAdmin(w, r); !ok {
+		return
+	}
+	if err := s.opts.Store.DeleteQuotaPolicy(r.Context(), r.PathValue("name"), actorName(r)); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
@@ -862,6 +1029,9 @@ func (s *Server) handleListRoutes(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePutRoute(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requirePlatformAdmin(w, r); !ok {
+		return
+	}
 	var rc domain.RouteConfig
 	if err := decodeJSON(r, &rc); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_json", err.Error())
@@ -881,7 +1051,10 @@ func (s *Server) handlePutRoute(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteRoute(w http.ResponseWriter, r *http.Request) {
-	if err := s.opts.Store.DeleteRouteConfig(r.Context(), r.PathValue("name"), "admin"); err != nil {
+	if _, ok := requirePlatformAdmin(w, r); !ok {
+		return
+	}
+	if err := s.opts.Store.DeleteRouteConfig(r.Context(), r.PathValue("name"), actorName(r)); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
@@ -891,6 +1064,9 @@ func (s *Server) handleDeleteRoute(w http.ResponseWriter, r *http.Request) {
 // --- NodeGrants, Nodes & Revisions ---
 
 func (s *Server) handleListNodeGrants(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requirePlatformAdmin(w, r); !ok {
+		return
+	}
 	items, err := s.opts.Store.ListNodeGrants(r.Context())
 	if err != nil {
 		writeStoreErr(w, err)
@@ -900,6 +1076,9 @@ func (s *Server) handleListNodeGrants(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePutNodeGrant(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requirePlatformAdmin(w, r); !ok {
+		return
+	}
 	var g domain.NodeGrant
 	if err := decodeJSON(r, &g); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_json", err.Error())
@@ -910,16 +1089,20 @@ func (s *Server) handlePutNodeGrant(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnprocessableEntity, "validation_error", "peer_identity is required")
 		return
 	}
-	saved, err := s.opts.Store.UpsertNodeGrant(r.Context(), g, "admin")
+	saved, err := s.opts.Store.UpsertNodeGrant(r.Context(), g, actorName(r))
 	if err != nil {
 		writeStoreErr(w, err)
 		return
 	}
+	s.recordAudit(r, "", "node_grant.upsert", "node_grant", g.GrantID, "SUCCESS")
 	writeJSON(w, http.StatusOK, saved)
 }
 
 func (s *Server) handleDeleteNodeGrant(w http.ResponseWriter, r *http.Request) {
-	if err := s.opts.Store.DeleteNodeGrant(r.Context(), r.PathValue("grant_id"), "admin"); err != nil {
+	if _, ok := requirePlatformAdmin(w, r); !ok {
+		return
+	}
+	if err := s.opts.Store.DeleteNodeGrant(r.Context(), r.PathValue("grant_id"), actorName(r)); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
@@ -927,6 +1110,9 @@ func (s *Server) handleDeleteNodeGrant(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requirePlatformAdmin(w, r); !ok {
+		return
+	}
 	items, err := s.opts.Store.ListNodeSyncStatus(r.Context())
 	if err != nil {
 		writeStoreErr(w, err)
@@ -935,7 +1121,61 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, items)
 }
 
+type dataPlaneView struct {
+	NodeID           string                 `json:"node_id"`
+	DiscoverySources []string               `json:"discovery_sources"`
+	XDS              *domain.NodeSyncStatus `json:"xds,omitempty"`
+	K8sPod           *crd.GatewayPod        `json:"k8s_pod,omitempty"`
+}
+
+func (s *Server) handleListDataPlanes(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requirePlatformAdmin(w, r); !ok {
+		return
+	}
+	xdsNodes, err := s.opts.Store.ListNodeSyncStatus(r.Context())
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	merged := make(map[string]*dataPlaneView, len(xdsNodes))
+	for i := range xdsNodes {
+		n := xdsNodes[i]
+		merged[n.NodeID] = &dataPlaneView{
+			NodeID:           n.NodeID,
+			DiscoverySources: []string{"xds"},
+			XDS:              &n,
+		}
+	}
+	if s.opts.K8sMode && s.opts.GatewayPods != nil {
+		for _, pod := range s.opts.GatewayPods.List() {
+			p := pod
+			if existing, ok := merged[p.Name]; ok {
+				existing.DiscoverySources = append(existing.DiscoverySources, "k8s_api")
+				existing.K8sPod = &p
+			} else {
+				merged[p.Name] = &dataPlaneView{
+					NodeID:           p.Name,
+					DiscoverySources: []string{"k8s_api"},
+					K8sPod:           &p,
+				}
+			}
+		}
+	}
+	out := make([]dataPlaneView, 0, len(merged))
+	for _, v := range merged {
+		out = append(out, *v)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].NodeID < out[j].NodeID })
+	writeJSON(w, http.StatusOK, map[string]any{
+		"k8s_mode":   s.opts.K8sMode,
+		"dataplanes": out,
+	})
+}
+
 func (s *Server) handleListRevisions(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requirePlatformAdmin(w, r); !ok {
+		return
+	}
 	limit := 50
 	if raw := r.URL.Query().Get("limit"); raw != "" {
 		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
@@ -970,6 +1210,69 @@ func (s *Server) handleRollbackRevision(w http.ResponseWriter, r *http.Request) 
 
 // --- C3 AuthN / Users / Tokens / Audit ---
 
+func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Username string `json:"username"`
+		Email    string `json:"email"`
+		Password string `json:"password"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	req.Username = strings.TrimSpace(req.Username)
+	req.Email = strings.TrimSpace(req.Email)
+	if len(req.Username) < 3 || len(req.Username) > 48 || !strings.Contains(req.Email, "@") {
+		writeErr(w, http.StatusUnprocessableEntity, "validation_error", "valid username (3..48 chars) and email are required")
+		return
+	}
+	if _, err := s.opts.Store.GetUserByUsername(r.Context(), req.Username); err == nil {
+		writeErr(w, http.StatusConflict, "user_exists", "username is already registered")
+		return
+	}
+	hash, err := auth.HashPassword(req.Password)
+	if err != nil {
+		writeErr(w, http.StatusUnprocessableEntity, "validation_error", err.Error())
+		return
+	}
+	u, err := s.opts.Store.UpsertUser(r.Context(), domain.CPUser{
+		UserID:          "usr_" + req.Username,
+		Username:        req.Username,
+		Email:           req.Email,
+		PasswordHash:    hash,
+		IsPlatformAdmin: false, // Self-registered users are never platform admins
+		Status:          "ACTIVE",
+	})
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	_ = s.opts.Store.AppendAuditLog(r.Context(), domain.AuditLog{
+		ActorUserID:  u.UserID,
+		ActorType:    "USER",
+		Action:       "user.register",
+		ResourceType: "cp_user",
+		ResourceID:   u.UserID,
+		SourceIP:     r.RemoteAddr,
+		Result:       "SUCCESS",
+	})
+	if s.opts.JWT == nil {
+		writeJSON(w, http.StatusCreated, map[string]any{"user": u})
+		return
+	}
+	tok, exp, err := s.opts.JWT.Issue(*u)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "jwt_issue_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"access_token": tok,
+		"expires_at":   exp,
+		"user":         u,
+		"team_roles":   map[string]string{},
+	})
+}
+
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Username string `json:"username"`
@@ -993,11 +1296,13 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "jwt_issue_failed", err.Error())
 		return
 	}
+	roles, _ := s.opts.Store.ListUserTeamRoles(r.Context(), u.UserID)
 	u.PasswordHash = ""
 	writeJSON(w, http.StatusOK, map[string]any{
 		"access_token": tok,
 		"expires_at":   exp,
 		"user":         u,
+		"team_roles":   roles,
 	})
 }
 

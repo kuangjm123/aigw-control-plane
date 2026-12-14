@@ -75,8 +75,12 @@ func TestCRDControllerSyncsSecretAndEndpointSlice(t *testing.T) {
 							Ready *bool `json:"ready"`
 						} `json:"conditions"`
 					}{
-						{Addresses: []string{"10.0.1.10"}, Conditions: struct{ Ready *bool `json:"ready"` }{Ready: &readyTrue}},
-						{Addresses: []string{"10.0.1.11"}, Conditions: struct{ Ready *bool `json:"ready"` }{Ready: &readyFalse}},
+						{Addresses: []string{"10.0.1.10"}, Conditions: struct {
+							Ready *bool `json:"ready"`
+						}{Ready: &readyTrue}},
+						{Addresses: []string{"10.0.1.11"}, Conditions: struct {
+							Ready *bool `json:"ready"`
+						}{Ready: &readyFalse}},
 					},
 				}},
 			})
@@ -110,5 +114,65 @@ func TestCRDControllerSyncsSecretAndEndpointSlice(t *testing.T) {
 	defer mu.Unlock()
 	if len(statusPuts) != 2 {
 		t.Fatalf("expected 2 status updates, got %d (%v)", len(statusPuts), statusPuts)
+	}
+}
+
+func TestControllerSyncsGatewayPods(t *testing.T) {
+	ctx := context.Background()
+	st := memory.New()
+	keys, _ := crypto.NewEphemeralKeyRing()
+	val := validator.New(st, validator.Policy{})
+	rec := NewReconciler(st, val, keys)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/aisecretbindings"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/aiclusters"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/pods"):
+			if got := r.URL.Query().Get("labelSelector"); got != "app.kubernetes.io/component=gateway" {
+				t.Errorf("unexpected labelSelector: %q", got)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{
+					{
+						"metadata": map[string]any{
+							"name":      "aigw-gateway-7d9c4b-xyz",
+							"namespace": "aigw-system",
+							"labels":    map[string]string{"app.kubernetes.io/component": "gateway"},
+						},
+						"spec": map[string]any{"nodeName": "worker-01"},
+						"status": map[string]any{
+							"phase": "Running",
+							"podIP": "10.244.1.15",
+							"conditions": []map[string]any{
+								{"type": "Ready", "status": "True"},
+							},
+						},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	ctrl := NewController(KubeClientConfig{
+		APIServerURL:         srv.URL,
+		Namespace:            "aigw-system",
+		GatewayLabelSelector: "app.kubernetes.io/component=gateway",
+	}, srv.Client(), rec)
+
+	if err := ctrl.SyncOnce(ctx); err != nil {
+		t.Fatalf("SyncOnce: %v", err)
+	}
+	pods := ctrl.GatewayPods().List()
+	if len(pods) != 1 {
+		t.Fatalf("expected 1 gateway pod, got %d", len(pods))
+	}
+	if pods[0].Name != "aigw-gateway-7d9c4b-xyz" || pods[0].PodIP != "10.244.1.15" || !pods[0].Ready {
+		t.Fatalf("unexpected gateway pod: %+v", pods[0])
 	}
 }

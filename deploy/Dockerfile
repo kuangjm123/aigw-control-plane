@@ -10,5 +10,5 @@ FROM alpine:3.20
 RUN apk add --no-cache ca-certificates tzdata
 COPY --from=builder /out/aigw-control-plane /usr/local/bin/aigw-control-plane
 COPY --from=builder /out/aigwctl /usr/local/bin/aigwctl
-EXPOSE 18010 18080
+EXPOSE 18010 18013 18080
 ENTRYPOINT ["/usr/local/bin/aigw-control-plane"]

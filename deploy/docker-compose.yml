@@ -1,6 +1,17 @@
+# Docker Compose 全栈编排（仿照 Higress 单机容器网络 DNS 组织方式）
+# 所有组件加入同一自定义 bridge 网络 aigw-net，通过容器服务名 DNS 互通（无需硬编码 127.0.0.1）。
+networks:
+  aigw-net:
+    driver: bridge
+    name: aigw-net
+
 services:
   postgres:
     image: postgres:16-alpine
+    networks:
+      aigw-net:
+        aliases:
+          - postgres
     environment:
       POSTGRES_USER: ${PG_USER:-aigw}
       POSTGRES_PASSWORD: ${PG_PASSWORD:-aigw_dev_pass}
@@ -15,6 +26,10 @@ services:
 
   redis:
     image: redis:7-alpine
+    networks:
+      aigw-net:
+        aliases:
+          - redis
     ports: ["6379:6379"]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
@@ -27,15 +42,26 @@ services:
       context: ../..
       dockerfile: aigw-control-plane/deploy/Dockerfile
     command: ["-c", "/etc/aigw/control-plane.yaml"]
+    networks:
+      aigw-net:
+        aliases:
+          - control-plane
+          - aigw-control-plane
     depends_on:
       postgres:
         condition: service_healthy
     environment:
+      AIGW_MODE: standalone
+      AIGW_CA_ENABLED: "true"
+      AIGW_CA_DATA_DIR: /var/lib/aigw/ca
+      AIGW_JOIN_TOKEN: ${AIGW_JOIN_TOKEN:-aigw-dev-join-token}
+      AIGW_ALLOWED_SERVICE_ACCOUNTS: "docker/*"
       AIGW_POSTGRES_DSN: ${AIGW_POSTGRES_DSN:-postgres://aigw:aigw_dev_pass@postgres:5432/aigw_cp?sslmode=disable}
       AIGW_MASTER_KEY: ${AIGW_MASTER_KEY:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}
     volumes:
       - ../configs/control-plane.yaml:/etc/aigw/control-plane.yaml:ro
-    ports: ["18010:18010", "18080:18080"]
+      - ca_data:/var/lib/aigw/ca
+    ports: ["18010:18010", "18013:18013", "18080:18080"]
     healthcheck:
       test: ["CMD", "/usr/local/bin/aigw-control-plane", "-healthcheck", "http://127.0.0.1:18080/readyz"]
       interval: 5s
@@ -46,15 +72,39 @@ services:
     build:
       context: ../../go-voy
       dockerfile: deploy/Dockerfile.govoy
-    command: ["-c", "/etc/govoy/bootstrap.yaml"]
+    command: ["-base-bootstrap", "/etc/govoy/bootstrap.yaml"]
+    networks:
+      aigw-net:
+        aliases:
+          - govoy
+          - aigw-gateway
     depends_on:
       redis:
         condition: service_healthy
       control-plane:
         condition: service_healthy
+    environment:
+      AIGW_NODE_ID: ${AIGW_NODE_ID:-govoy-docker-01}
+      AIGW_NODE_CLUSTER: ${AIGW_NODE_CLUSTER:-ai-gateway-docker}
+      POD_NAMESPACE: docker
+      POD_SERVICE_ACCOUNT: ${AIGW_NODE_ID:-govoy-docker-01}
+      AIGW_CONTROL_PLANE_HOST: control-plane
+      AIGW_CONTROL_PLANE_PORT: "18010"
+      AIGW_CA_PORT: "18013"
+      AIGW_ADS_ADDRESS: control-plane:18010
+      AIGW_CA_ADDRESS: control-plane:18013
+      AIGW_JOIN_TOKEN: ${AIGW_JOIN_TOKEN:-aigw-dev-join-token}
+      AIGW_ROOT_CA_FILE: /var/run/secrets/aigw/ca-root-cert/root-cert.pem
+      AIGW_REDIS_ADDRESS: redis:6379
+      AIGW_USAGE_GRPC_ADDRESS: control-plane:18011
+      AIGW_BILLING_GRPC_ADDRESS: control-plane:18012
     volumes:
-      - ../../go-voy/configs/aigw-m6-bootstrap.yaml:/etc/govoy/bootstrap.yaml:ro
-    ports: ["10080:10080", "10443:10443", "9901:9901"]
+      - ../../go-voy/configs/docker-bootstrap.yaml:/etc/govoy/bootstrap.yaml:ro
+      - ca_data:/var/run/secrets/aigw/ca-root-cert:ro
+      - govoy_outbox:/var/lib/govoy/outbox
+    ports: ["10080:10080", "10443:10443", "9901:9901", "15020:15020", "15021:15021"]
 
 volumes:
   pg_cp_data:
+  ca_data:
+  govoy_outbox:

@@ -1,0 +1,6 @@
+apiVersion: v2
+name: aigw
+description: AI Gateway (aigw-control-plane + govoy data plane) Helm Chart
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

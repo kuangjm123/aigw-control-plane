@@ -1,0 +1,115 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "aigw.gatewayServiceName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: {{ include "aigw.gatewayServiceName" . }}
+    app.kubernetes.io/component: gateway
+spec:
+  replicas: {{ .Values.gateway.replicaCount }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "aigw.gatewayServiceName" . }}
+      app.kubernetes.io/component: gateway
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ include "aigw.gatewayServiceName" . }}
+        app.kubernetes.io/component: gateway
+    spec:
+      containers:
+        - name: govoy
+          image: "{{ .Values.gateway.image.repository }}:{{ .Values.gateway.image.tag }}"
+          imagePullPolicy: {{ .Values.gateway.image.pullPolicy }}
+          command: ["/usr/local/bin/govoy-agent"]
+          args:
+            - "-base-bootstrap"
+            - "/etc/govoy/bootstrap.yaml"
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: POD_SERVICE_ACCOUNT
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.serviceAccountName
+            - name: AIGW_NODE_CLUSTER
+              value: {{ .Values.gateway.nodeCluster | quote }}
+            # 仿照 Higress：拼接控制面域名与端口注入环境变量，供 govoy-agent 建连 CA 与 xDS Proxy
+            - name: AIGW_CONTROL_PLANE_HOST
+              value: {{ include "aigw.controlPlaneHost" . | quote }}
+            - name: AIGW_CONTROL_PLANE_PORT
+              value: {{ .Values.controlPlane.service.adsPort | quote }}
+            - name: AIGW_CA_PORT
+              value: {{ .Values.controlPlane.service.caPort | quote }}
+            - name: AIGW_ADS_ADDRESS
+              value: {{ include "aigw.controlPlaneADSAddress" . | quote }}
+            - name: AIGW_CA_ADDRESS
+              value: {{ include "aigw.controlPlaneCAAddress" . | quote }}
+            - name: AIGW_TRUST_DOMAIN
+              value: {{ .Values.controlPlane.ca.trustDomain | quote }}
+            - name: AIGW_ROOT_CA_FILE
+              value: "/var/run/secrets/aigw/ca-root-cert/root-cert.pem"
+            - name: AIGW_TOKEN_FILE
+              value: "/var/run/secrets/aigw/token/token"
+            - name: AIGW_USAGE_GRPC_ADDRESS
+              value: {{ include "aigw.controlPlaneUsageAddress" . | quote }}
+            - name: AIGW_BILLING_GRPC_ADDRESS
+              value: {{ include "aigw.controlPlaneBillingAddress" . | quote }}
+{{- if .Values.gateway.redis.enabled }}
+            - name: AIGW_REDIS_ADDRESS
+              value: {{ include "aigw.redisAddress" . | quote }}
+{{- end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.gateway.service.httpPort }}
+            - name: https
+              containerPort: {{ .Values.gateway.service.httpsPort }}
+            - name: admin
+              containerPort: {{ .Values.gateway.adminPort }}
+            - name: probe
+              containerPort: 15021
+            - name: metrics
+              containerPort: 15020
+          livenessProbe:
+            httpGet:
+              path: /healthz/live
+              port: probe
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /healthz/ready
+              port: probe
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          volumeMounts:
+            - name: bootstrap
+              mountPath: /etc/govoy
+              readOnly: true
+            - name: aigw-token
+              mountPath: /var/run/secrets/aigw/token
+              readOnly: true
+            - name: aigw-ca-root
+              mountPath: /var/run/secrets/aigw/ca-root-cert
+              readOnly: true
+      volumes:
+        - name: bootstrap
+          configMap:
+            name: {{ include "aigw.gatewayServiceName" . }}-bootstrap
+        - name: aigw-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600
+                  audience: aigw-ca
+        - name: aigw-ca-root
+          configMap:
+            name: aigw-ca-root-cert

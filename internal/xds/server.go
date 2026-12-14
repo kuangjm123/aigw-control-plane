@@ -88,6 +88,7 @@ type Server struct {
 
 	instanceID  string
 	requireMTLS bool
+	trustPolicy TrustPolicy
 	store       store.ConfigStore
 	compiler    *compiler.Compiler
 	metrics     *Metrics
@@ -112,6 +113,13 @@ func NewServer(instanceID string, requireMTLS bool, st store.ConfigStore, comp *
 		snapshots:   make(map[string]*compiler.NodeSnapshot),
 		streams:     make(map[int64]*activeStream),
 	}
+}
+
+// SetTrustPolicy configures default SPIFFE ServiceAccount trust for CA-signed nodes.
+func (s *Server) SetTrustPolicy(p TrustPolicy) {
+	s.mu.Lock()
+	s.trustPolicy = p
+	s.mu.Unlock()
 }
 
 // Metrics returns live ADS server counters.
@@ -147,7 +155,7 @@ func (s *Server) Reload(ctx context.Context) error {
 
 	compiled := make(map[string]*compiler.NodeSnapshot, len(nodes))
 	for nodeID, req := range nodes {
-		grant, _, err := resolveNodeGrant(s.requireMTLS, req.peerIDs, req.verified, nodeID, bundle.NodeGrants)
+		grant, _, err := resolveNodeGrantWithPolicy(s.requireMTLS, s.trustPolicy, req.peerIDs, req.verified, nodeID, bundle.NodeGrants)
 		if err != nil {
 			log.Printf("xds: node %q authorization revoked during reload: %v", nodeID, err)
 			continue
@@ -398,7 +406,7 @@ func (s *Server) ensureNodeSnapshot(ctx context.Context, st *activeStream, nodeI
 		s.mu.Unlock()
 	}
 
-	grant, peerID, err := resolveNodeGrant(s.requireMTLS, st.peerIDs, st.verified, nodeID, bundle.NodeGrants)
+	grant, peerID, err := resolveNodeGrantWithPolicy(s.requireMTLS, s.trustPolicy, st.peerIDs, st.verified, nodeID, bundle.NodeGrants)
 	if err != nil {
 		return err
 	}

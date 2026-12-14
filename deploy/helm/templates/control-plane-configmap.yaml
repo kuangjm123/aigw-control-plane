@@ -1,0 +1,45 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "aigw.controlPlaneServiceName" . }}-config
+  namespace: {{ .Release.Namespace }}
+data:
+  control-plane.yaml: |
+    mode: k8s
+    components:
+{{- range .Values.controlPlane.components }}
+      - {{ . }}
+{{- end }}
+    server:
+      ads_address: 0.0.0.0:{{ .Values.controlPlane.service.adsPort }}
+      http_address: 0.0.0.0:{{ .Values.controlPlane.service.httpPort }}
+      compile_debounce: 150ms
+      reconcile_poll_interval: 15s
+    kubernetes:
+      namespace: {{ .Release.Namespace }}
+      gateway_label_selector: "app.kubernetes.io/name={{ include "aigw.gatewayServiceName" . }},app.kubernetes.io/component=gateway"
+      poll_interval: 5s
+    ca:
+      enabled: {{ .Values.controlPlane.ca.enabled }}
+      address: 0.0.0.0:{{ .Values.controlPlane.service.caPort }}
+      trust_domain: {{ .Values.controlPlane.ca.trustDomain }}
+      cert_ttl: {{ .Values.controlPlane.ca.certTTL }}
+      allowed_service_accounts:
+        - "{{ .Release.Namespace }}/default"
+        - "{{ .Release.Namespace }}/{{ include "aigw.gatewayServiceName" . }}"
+    storage:
+      postgres:
+        dsn_env: AIGW_POSTGRES_DSN
+        auto_migrate: true
+        require: {{ .Values.controlPlane.postgres.require }}
+    auth:
+      admin_token_env: AIGW_ADMIN_TOKEN
+      allow_insecure_dev: {{ .Values.controlPlane.auth.allowInsecureDev }}
+    security:
+      allowed_provider_domains:
+{{- range .Values.gateway.security.allowedProviderDomains }}
+        - {{ . | quote }}
+{{- end }}
+      block_private_ips: {{ .Values.gateway.security.blockPrivateIPs }}
+      max_fallback_attempts: {{ .Values.gateway.security.maxFallbackAttempts }}
+      max_retry_after: {{ .Values.gateway.security.maxRetryAfter }}

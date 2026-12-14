@@ -1,0 +1,61 @@
+global:
+  clusterDomain: cluster.local
+
+controlPlane:
+  replicaCount: 1
+  image:
+    repository: aigw-control-plane
+    tag: latest
+    pullPolicy: IfNotPresent
+  service:
+    type: ClusterIP
+    adsPort: 18010
+    httpPort: 18080
+    usagePort: 18011
+    billingPort: 18012
+    caPort: 18013
+  ca:
+    enabled: true
+    trustDomain: cluster.local
+    certTTL: 24h
+  # k8s 模式：启用 api + ads + crd，监听 K8s API 资源感知数据面 Pod 与 CRD
+  components:
+    - api
+    - ads
+    - crd
+  postgres:
+    dsnSecretName: ""
+    dsnSecretKey: dsn
+    require: false
+  auth:
+    allowInsecureDev: true
+
+gateway:
+  replicaCount: 2
+  image:
+    repository: govoy
+    tag: latest
+    pullPolicy: IfNotPresent
+  nodeCluster: ai-gateway-prod
+  ads:
+    insecure: true
+    initialFetchTimeout: 15s
+    requiredTypes:
+      - CDS
+      - RDS
+  adminPort: 9901
+  service:
+    type: LoadBalancer
+    httpPort: 10080
+    httpsPort: 10443
+  redis:
+    enabled: false
+    address: "" # 留空则拼接 <release>-redis.<namespace>.svc.<clusterDomain>:6379
+  security:
+    allowedProviderDomains:
+      - api.openai.com
+      - "*.openai.azure.com"
+      - api.anthropic.com
+    blockPrivateIPs: true
+    maxFallbackAttempts: 5
+    maxRetryAfter: 5s

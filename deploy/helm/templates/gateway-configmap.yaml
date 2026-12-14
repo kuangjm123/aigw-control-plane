@@ -1,0 +1,89 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "aigw.gatewayServiceName" . }}-bootstrap
+  namespace: {{ .Release.Namespace }}
+data:
+  # 仿照 Higress：部分静态配置（Admin、Security、Listener、控制面服务域名与端口）直接渲染进静态引导文件，
+  # 实例级字段（如 POD_NAME -> node.id）通过 Pod 环境变量注入并覆盖。
+  bootstrap.yaml: |
+    node:
+      id: govoy-gateway
+      cluster: {{ .Values.gateway.nodeCluster }}
+
+    admin:
+      address: 0.0.0.0:{{ .Values.gateway.adminPort }}
+
+    istio:
+      ads:
+        address: {{ include "aigw.controlPlaneADSAddress" . }}
+        insecure: {{ .Values.gateway.ads.insecure }}
+        initial_fetch_timeout: {{ .Values.gateway.ads.initialFetchTimeout }}
+        required_types:
+{{- range .Values.gateway.ads.requiredTypes }}
+          - {{ . }}
+{{- end }}
+
+    ai_gateway:
+{{- if .Values.gateway.redis.enabled }}
+      policy_store:
+        redis:
+          address: {{ include "aigw.redisAddress" . }}
+          username_env: GOVOY_REDIS_USERNAME
+          password_env: GOVOY_REDIS_PASSWORD
+          operation_timeout: 50ms
+{{- end }}
+      reporting:
+        usage:
+          grpc_address: {{ include "aigw.controlPlaneUsageAddress" . }}
+          insecure: true
+          batch_size: 200
+          flush_interval: 1s
+          outbox_dir: /var/lib/govoy/outbox/usage
+          max_outbox_bytes: 67108864
+        billing:
+          grpc_address: {{ include "aigw.controlPlaneBillingAddress" . }}
+          insecure: true
+          batch_size: 100
+          flush_interval: 500ms
+          outbox_dir: /var/lib/govoy/outbox/billing
+          max_outbox_bytes: 67108864
+      security:
+        allowed_provider_domains:
+{{- range .Values.gateway.security.allowedProviderDomains }}
+          - {{ . | quote }}
+{{- end }}
+        block_private_ips: {{ .Values.gateway.security.blockPrivateIPs }}
+        max_json_depth: 32
+        max_model_length: 128
+        max_fallback_attempts: {{ .Values.gateway.security.maxFallbackAttempts }}
+        max_retry_after: {{ .Values.gateway.security.maxRetryAfter }}
+
+    static_resources:
+      listeners:
+        - name: ai_ingress_http
+          address: 0.0.0.0:{{ .Values.gateway.service.httpPort }}
+          max_concurrent_connections: 4096
+          filter_chains:
+            - name: default
+              filters:
+                - name: envoy.filters.network.http_connection_manager
+                  typed_config:
+                    stat_prefix: ai_ingress_http
+                    server_name: go-voy
+                    request_timeout: 60s
+                    header_read_timeout: 10s
+                    idle_timeout: 60s
+                    max_header_bytes: 65536
+                    max_request_bytes: 4194304
+                    trusted_proxies:
+                      - 10.0.0.0/8
+                      - 172.16.0.0/12
+                      - 192.168.0.0/16
+                      - 127.0.0.1/32
+                    rds:
+                      route_config_name: ai_routes
+                      ads: true
+                    http_filters:
+                      - name: go_voy.filters.http.aigw
+                      - name: envoy.filters.http.router

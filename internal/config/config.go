@@ -15,7 +15,14 @@ import (
 // Config configures the aigw-control-plane server.
 type Config struct {
 	InstanceID string   `yaml:"instance_id"`
+	Mode       string   `yaml:"mode"` // standalone | k8s
 	Components []string `yaml:"components"`
+
+	Kubernetes struct {
+		Namespace            string `yaml:"namespace"`
+		GatewayLabelSelector string `yaml:"gateway_label_selector"`
+		PollInterval         string `yaml:"poll_interval"`
+	} `yaml:"kubernetes"`
 
 	Server struct {
 		ADSAddress            string `yaml:"ads_address"`
@@ -53,6 +60,17 @@ type Config struct {
 		RequireClientCertificate bool   `yaml:"require_client_certificate"`
 	} `yaml:"grpc_tls"`
 
+	CA struct {
+		Enabled                bool     `yaml:"enabled"`
+		Address                string   `yaml:"address"`
+		TrustDomain            string   `yaml:"trust_domain"`
+		DataDir                string   `yaml:"data_dir"`
+		CertTTL                string   `yaml:"cert_ttl"`
+		JoinTokenEnv           string   `yaml:"join_token_env"`
+		AllowedServiceAccounts []string `yaml:"allowed_service_accounts"`
+		DNSNames               []string `yaml:"dns_names"`
+	} `yaml:"ca"`
+
 	Security struct {
 		AllowedProviderDomains []string `yaml:"allowed_provider_domains"`
 		BlockPrivateIPs        bool     `yaml:"block_private_ips"`
@@ -81,6 +99,28 @@ func (c *Config) ApplyDefaults() {
 	}
 	if len(c.Components) == 0 {
 		c.Components = []string{"api", "ads"}
+	}
+	if c.Mode == "" {
+		if envMode := strings.TrimSpace(os.Getenv("AIGW_MODE")); envMode != "" {
+			c.Mode = strings.ToLower(envMode)
+		} else if c.HasComponent("crd") {
+			c.Mode = "k8s"
+		} else {
+			c.Mode = "standalone"
+		}
+	}
+	if c.Kubernetes.Namespace == "" {
+		c.Kubernetes.Namespace = strings.TrimSpace(os.Getenv("AIGW_CRD_NAMESPACE"))
+	}
+	if c.Kubernetes.GatewayLabelSelector == "" {
+		if sel := strings.TrimSpace(os.Getenv("AIGW_GATEWAY_SELECTOR")); sel != "" {
+			c.Kubernetes.GatewayLabelSelector = sel
+		} else {
+			c.Kubernetes.GatewayLabelSelector = "app.kubernetes.io/component=gateway"
+		}
+	}
+	if c.Kubernetes.PollInterval == "" {
+		c.Kubernetes.PollInterval = "5s"
 	}
 	if c.Server.ADSAddress == "" {
 		c.Server.ADSAddress = "0.0.0.0:18010"
@@ -121,6 +161,33 @@ func (c *Config) ApplyDefaults() {
 	if c.Security.MaxRetryAfter == "" {
 		c.Security.MaxRetryAfter = "5s"
 	}
+	if !c.CA.Enabled && (strings.EqualFold(os.Getenv("AIGW_CA_ENABLED"), "true") || c.HasComponent("ca")) {
+		c.CA.Enabled = true
+	}
+	if c.CA.Address == "" {
+		c.CA.Address = "0.0.0.0:18013"
+	}
+	if c.CA.TrustDomain == "" {
+		c.CA.TrustDomain = "cluster.local"
+	}
+	if c.CA.DataDir == "" {
+		c.CA.DataDir = strings.TrimSpace(os.Getenv("AIGW_CA_DATA_DIR"))
+	}
+	if c.CA.CertTTL == "" {
+		c.CA.CertTTL = "24h"
+	}
+	if c.CA.JoinTokenEnv == "" {
+		c.CA.JoinTokenEnv = "AIGW_JOIN_TOKEN"
+	}
+	if len(c.CA.AllowedServiceAccounts) == 0 {
+		if raw := strings.TrimSpace(os.Getenv("AIGW_ALLOWED_SERVICE_ACCOUNTS")); raw != "" {
+			for _, item := range strings.Split(raw, ",") {
+				if trimmed := strings.TrimSpace(item); trimmed != "" {
+					c.CA.AllowedServiceAccounts = append(c.CA.AllowedServiceAccounts, trimmed)
+				}
+			}
+		}
+	}
 }
 
 // PostgresAutoMigrate reports whether DDL migration runs on startup (defaults true).
@@ -139,6 +206,27 @@ func (c *Config) HasComponent(name string) bool {
 		}
 	}
 	return false
+}
+
+// IsKubernetesMode reports whether the control plane should watch K8s API
+// resources (CRDs and data-plane gateway Pods).
+func (c *Config) IsKubernetesMode() bool {
+	if c == nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(c.Mode), "k8s") || c.HasComponent("crd")
+}
+
+// KubernetesPollDuration parses Kubernetes.PollInterval with a 5s default.
+func (c *Config) KubernetesPollDuration() time.Duration {
+	if c == nil {
+		return 5 * time.Second
+	}
+	d, err := time.ParseDuration(c.Kubernetes.PollInterval)
+	if err != nil || d <= 0 {
+		return 5 * time.Second
+	}
+	return d
 }
 
 // BaseURLPolicy returns the SSRF validation policy for provider base_url and endpoints.

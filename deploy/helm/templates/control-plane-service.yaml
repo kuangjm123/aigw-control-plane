@@ -1,0 +1,29 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "aigw.controlPlaneServiceName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: {{ include "aigw.controlPlaneServiceName" . }}
+    app.kubernetes.io/component: control-plane
+spec:
+  type: {{ .Values.controlPlane.service.type }}
+  selector:
+    app.kubernetes.io/name: {{ include "aigw.controlPlaneServiceName" . }}
+    app.kubernetes.io/component: control-plane
+  ports:
+    - name: grpc-ads
+      port: {{ .Values.controlPlane.service.adsPort }}
+      targetPort: grpc-ads
+    - name: http-api
+      port: {{ .Values.controlPlane.service.httpPort }}
+      targetPort: http-api
+    - name: grpc-usage
+      port: {{ .Values.controlPlane.service.usagePort }}
+      targetPort: {{ .Values.controlPlane.service.usagePort }}
+    - name: grpc-billing
+      port: {{ .Values.controlPlane.service.billingPort }}
+      targetPort: {{ .Values.controlPlane.service.billingPort }}
+    - name: grpc-ca
+      port: {{ .Values.controlPlane.service.caPort }}
+      targetPort: grpc-ca

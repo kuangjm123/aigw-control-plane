@@ -14,8 +14,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"aigw-control-plane/internal/crypto"
@@ -297,21 +299,89 @@ func (r *Reconciler) ReconcileSecretBinding(ctx context.Context, cr AiSecretBind
 
 // KubeClientConfig configures the lightweight in-cluster Kubernetes API client.
 type KubeClientConfig struct {
-	APIServerURL string
-	BearerToken  string
-	CAFile       string
-	Namespace    string
+	APIServerURL         string
+	BearerToken          string
+	CAFile               string
+	Namespace            string
+	GatewayLabelSelector string
 }
 
-// Controller polls Kubernetes API Server for AIGW CRDs and writes back status.
+// GatewayPod represents a data-plane Pod discovered via Kubernetes API.
+type GatewayPod struct {
+	Name       string            `json:"name"`
+	Namespace  string            `json:"namespace"`
+	PodIP      string            `json:"pod_ip"`
+	NodeName   string            `json:"node_name"`
+	Phase      string            `json:"phase"`
+	Ready      bool              `json:"ready"`
+	Labels     map[string]string `json:"labels,omitempty"`
+	ObservedAt time.Time         `json:"observed_at"`
+}
+
+// GatewayPodStore holds the latest snapshot of data-plane Pods discovered from K8s API.
+type GatewayPodStore struct {
+	mu   sync.RWMutex
+	pods map[string]GatewayPod
+}
+
+// NewGatewayPodStore creates an empty GatewayPodStore.
+func NewGatewayPodStore() *GatewayPodStore {
+	return &GatewayPodStore{pods: make(map[string]GatewayPod)}
+}
+
+// Replace swaps the discovered Pod snapshot.
+func (s *GatewayPodStore) Replace(items []GatewayPod) {
+	next := make(map[string]GatewayPod, len(items))
+	for _, p := range items {
+		next[p.Name] = p
+	}
+	s.mu.Lock()
+	s.pods = next
+	s.mu.Unlock()
+}
+
+// List returns all discovered gateway Pods sorted by name.
+func (s *GatewayPodStore) List() []GatewayPod {
+	s.mu.RLock()
+	out := make([]GatewayPod, 0, len(s.pods))
+	for _, p := range s.pods {
+		out = append(out, p)
+	}
+	s.mu.RUnlock()
+	return out
+}
+
+type k8sPodList struct {
+	Items []struct {
+		Metadata struct {
+			Name      string            `json:"name"`
+			Namespace string            `json:"namespace"`
+			Labels    map[string]string `json:"labels"`
+		} `json:"metadata"`
+		Spec struct {
+			NodeName string `json:"nodeName"`
+		} `json:"spec"`
+		Status struct {
+			Phase      string `json:"phase"`
+			PodIP      string `json:"podIP"`
+			Conditions []struct {
+				Type   string `json:"type"`
+				Status string `json:"status"`
+			} `json:"conditions"`
+		} `json:"status"`
+	} `json:"items"`
+}
+
+// Controller polls Kubernetes API Server for AIGW CRDs and gateway Pods and writes back status.
 type Controller struct {
 	cfg        KubeClientConfig
 	httpClient *http.Client
 	rec        *Reconciler
+	pods       *GatewayPodStore
 }
 
 // NewInClusterController builds a Controller using standard Kubernetes ServiceAccount credentials.
-func NewInClusterController(rec *Reconciler, namespace string) (*Controller, error) {
+func NewInClusterController(rec *Reconciler, namespace, gatewaySelector string) (*Controller, error) {
 	host := os.Getenv("KUBERNETES_SERVICE_HOST")
 	port := os.Getenv("KUBERNETES_SERVICE_PORT")
 	if host == "" || port == "" {
@@ -328,9 +398,10 @@ func NewInClusterController(rec *Reconciler, namespace string) (*Controller, err
 	pool := x509.NewCertPool()
 	pool.AppendCertsFromPEM(caBytes)
 	return NewController(KubeClientConfig{
-		APIServerURL: "https://" + host + ":" + port,
-		BearerToken:  strings.TrimSpace(string(tokBytes)),
-		Namespace:    namespace,
+		APIServerURL:         "https://" + host + ":" + port,
+		BearerToken:          strings.TrimSpace(string(tokBytes)),
+		Namespace:            namespace,
+		GatewayLabelSelector: gatewaySelector,
 	}, &http.Client{
 		Timeout:   10 * time.Second,
 		Transport: &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool}},
@@ -342,7 +413,17 @@ func NewController(cfg KubeClientConfig, client *http.Client, rec *Reconciler) *
 	if client == nil {
 		client = &http.Client{Timeout: 10 * time.Second}
 	}
-	return &Controller{cfg: cfg, httpClient: client, rec: rec}
+	return &Controller{
+		cfg:        cfg,
+		httpClient: client,
+		rec:        rec,
+		pods:       NewGatewayPodStore(),
+	}
+}
+
+// GatewayPods returns the live K8s-discovered gateway Pod store.
+func (c *Controller) GatewayPods() *GatewayPodStore {
+	return c.pods
 }
 
 // SyncOnce performs a single reconciliation pass for AiSecretBindings and AiClusters.
@@ -392,7 +473,47 @@ func (c *Controller) SyncOnce(ctx context.Context) error {
 		st, _ := c.rec.ReconcileCluster(ctx, cl, slices)
 		_ = c.putStatus(ctx, fmt.Sprintf("/apis/aigw.govoy.io/v1alpha1/namespaces/%s/aiclusters/%s/status", cl.Metadata.Namespace, cl.Metadata.Name), st)
 	}
+
+	// 3. Watch data-plane gateway Pods via K8s API (K8s mode only).
+	c.syncGatewayPods(ctx, nsPath)
 	return nil
+}
+
+func (c *Controller) syncGatewayPods(ctx context.Context, nsPath string) {
+	if c.pods == nil {
+		return
+	}
+	selector := c.cfg.GatewayLabelSelector
+	if selector == "" {
+		selector = "app.kubernetes.io/component=gateway"
+	}
+	podURL := "/api/v1" + nsPath + "/pods?labelSelector=" + url.QueryEscape(selector)
+	var list k8sPodList
+	if err := c.getJSON(ctx, podURL, &list); err != nil {
+		return
+	}
+	now := time.Now().UTC()
+	out := make([]GatewayPod, 0, len(list.Items))
+	for _, item := range list.Items {
+		ready := false
+		for _, cond := range item.Status.Conditions {
+			if cond.Type == "Ready" && cond.Status == "True" {
+				ready = true
+				break
+			}
+		}
+		out = append(out, GatewayPod{
+			Name:       item.Metadata.Name,
+			Namespace:  item.Metadata.Namespace,
+			PodIP:      item.Status.PodIP,
+			NodeName:   item.Spec.NodeName,
+			Phase:      item.Status.Phase,
+			Ready:      ready,
+			Labels:     item.Metadata.Labels,
+			ObservedAt: now,
+		})
+	}
+	c.pods.Replace(out)
 }
 
 // Run polls Kubernetes API Server on interval until ctx is canceled.

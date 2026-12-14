@@ -25,6 +25,7 @@ import (
 
 	"aigw-control-plane/internal/adminapi"
 	"aigw-control-plane/internal/auth"
+	"aigw-control-plane/internal/ca"
 	"aigw-control-plane/internal/compiler"
 	"aigw-control-plane/internal/config"
 	"aigw-control-plane/internal/crd"
@@ -37,6 +38,7 @@ import (
 	"aigw-control-plane/internal/validator"
 	"aigw-control-plane/internal/xds"
 	"aigw-control-plane/web"
+	cav1 "go-voy/api/ca/v1"
 )
 
 func main() {
@@ -81,17 +83,78 @@ func main() {
 		MaxFallbackAttempts: cfg.Security.MaxFallbackAttempts,
 	})
 
-	requireMTLS := cfg.GRPCTLS != nil && cfg.GRPCTLS.RequireClientCertificate
+	requireMTLS := (cfg.GRPCTLS != nil && cfg.GRPCTLS.RequireClientCertificate) || cfg.CA.Enabled
 	xdsSrv := xds.NewServer(cfg.InstanceID, requireMTLS, cfgStore, comp)
 
 	var (
 		adsGRPCSrv *grpc.Server
+		caGRPCSrv  *grpc.Server
+		certProv   *ca.ServerCertProvider
 		httpSrv    *http.Server
+		gwPodStore *crd.GatewayPodStore
 	)
+
+	if cfg.CA.Enabled {
+		caInst, caAuth, err := initControlPlaneCA(ctx, cfg)
+		if err != nil {
+			log.Fatalf("ca init: %v", err)
+		}
+		certTTL, err := time.ParseDuration(cfg.CA.CertTTL)
+		if err != nil || certTTL <= 0 {
+			certTTL = ca.DefaultLeafTTL
+		}
+		dnsNames := cfg.CA.DNSNames
+		if len(dnsNames) == 0 {
+			dnsNames = defaultControlPlaneDNSNames(cfg)
+		}
+		certProv, err = ca.NewServerCertProvider(caInst, dnsNames, certTTL)
+		if err != nil {
+			log.Fatalf("ca server cert init: %v", err)
+		}
+		go certProv.RunRotation(ctx)
+
+		allowedSAs := cfg.CA.AllowedServiceAccounts
+		if len(allowedSAs) == 0 && cfg.IsKubernetesMode() {
+			ns := cfg.Kubernetes.Namespace
+			if ns == "" {
+				ns = "aigw-system"
+			}
+			allowedSAs = []string{ns + "/*"}
+		}
+		xdsSrv.SetTrustPolicy(xds.TrustPolicy{
+			TrustDomain:            cfg.CA.TrustDomain,
+			AllowedServiceAccounts: allowedSAs,
+			AllowSameCA:            true,
+		})
+
+		caLn, err := net.Listen("tcp", cfg.CA.Address)
+		if err != nil {
+			log.Fatalf("listen ca %s: %v", cfg.CA.Address, err)
+		}
+		caGRPCSrv = grpc.NewServer(grpc.Creds(credentials.NewTLS(certProv.TLSConfig(false))))
+		cav1.RegisterCertificateAuthorityServer(caGRPCSrv, ca.NewServer(caInst, caAuth))
+		go func() {
+			if err := caGRPCSrv.Serve(caLn); err != nil {
+				log.Printf("ca server stopped: %v", err)
+			}
+		}()
+	}
+
+	if cfg.IsKubernetesMode() {
+		rec := crd.NewReconciler(cfgStore, val, keyRing)
+		ctrl, err := crd.NewInClusterController(rec, cfg.Kubernetes.Namespace, cfg.Kubernetes.GatewayLabelSelector)
+		if err != nil {
+			log.Fatalf("k8s controller init: %v", err)
+		}
+		gwPodStore = ctrl.GatewayPods()
+		go ctrl.Run(ctx, cfg.KubernetesPollDuration())
+	}
 
 	if cfg.HasComponent("ads") {
 		var grpcOpts []grpc.ServerOption
-		if cfg.GRPCTLS != nil {
+		if certProv != nil {
+			grpcOpts = append(grpcOpts, grpc.Creds(credentials.NewTLS(certProv.TLSConfig(true))))
+		} else if cfg.GRPCTLS != nil {
 			creds, err := loadServerCreds(cfg.GRPCTLS.CAFile, cfg.GRPCTLS.CertFile, cfg.GRPCTLS.KeyFile, cfg.GRPCTLS.RequireClientCertificate)
 			if err != nil {
 				log.Fatalf("grpc tls: %v", err)
@@ -128,6 +191,8 @@ func main() {
 			DB:               db,
 			AdminToken:       adminToken,
 			AllowInsecureDev: cfg.Auth.AllowInsecureDev,
+			K8sMode:          cfg.IsKubernetesMode(),
+			GatewayPods:      gwPodStore,
 		})
 		httpLn, err := net.Listen("tcp", cfg.Server.HTTPAddress)
 		if err != nil {
@@ -145,21 +210,12 @@ func main() {
 		}()
 	}
 
-	if cfg.HasComponent("crd") {
-		rec := crd.NewReconciler(cfgStore, val, keyRing)
-		ctrl, err := crd.NewInClusterController(rec, os.Getenv("AIGW_CRD_NAMESPACE"))
-		if err != nil {
-			log.Fatalf("crd controller init: %v", err)
-		}
-		go ctrl.Run(ctx, 5*time.Second)
-	}
-
 	mode := "in-memory (NON-PERSISTENT)"
 	if db != nil {
 		mode = "postgres"
 	}
-	log.Printf("aigw-control-plane started: instance=%s mode=%s components=%v ads=%s http=%s",
-		cfg.InstanceID, mode, cfg.Components, cfg.Server.ADSAddress, cfg.Server.HTTPAddress)
+	log.Printf("aigw-control-plane started: instance=%s mode=%s k8s_mode=%v components=%v ads=%s http=%s",
+		cfg.InstanceID, mode, cfg.IsKubernetesMode(), cfg.Components, cfg.Server.ADSAddress, cfg.Server.HTTPAddress)
 
 	<-ctx.Done()
 	if httpSrv != nil {
@@ -169,6 +225,72 @@ func main() {
 	}
 	if adsGRPCSrv != nil {
 		adsGRPCSrv.GracefulStop()
+	}
+	if caGRPCSrv != nil {
+		caGRPCSrv.GracefulStop()
+	}
+}
+
+func initControlPlaneCA(ctx context.Context, cfg *config.Config) (*ca.CA, ca.Authenticator, error) {
+	opts := ca.Options{
+		TrustDomain: cfg.CA.TrustDomain,
+		DataDir:     cfg.CA.DataDir,
+	}
+	var auth ca.Authenticator
+	if cfg.IsKubernetesMode() {
+		host := os.Getenv("KUBERNETES_SERVICE_HOST")
+		port := os.Getenv("KUBERNETES_SERVICE_PORT")
+		tokBytes, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/token")
+		if err != nil {
+			return nil, nil, fmt.Errorf("read serviceaccount token: %w", err)
+		}
+		caBytes, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/ca.crt")
+		if err != nil {
+			return nil, nil, fmt.Errorf("read serviceaccount ca: %w", err)
+		}
+		pool := x509.NewCertPool()
+		pool.AppendCertsFromPEM(caBytes)
+		k8sCfg := &ca.K8sSyncConfig{
+			APIServerURL: "https://" + host + ":" + port,
+			BearerToken:  string(tokBytes),
+			Namespace:    cfg.Kubernetes.Namespace,
+			HTTPClient: &http.Client{
+				Timeout:   10 * time.Second,
+				Transport: &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool}},
+			},
+		}
+		opts.K8s = k8sCfg
+		auth = &ca.TokenReviewAuthenticator{
+			K8s:         k8sCfg,
+			TrustDomain: cfg.CA.TrustDomain,
+			Audience:    "aigw-ca",
+		}
+	} else {
+		auth = &ca.JoinTokenAuthenticator{
+			ExpectedToken: os.Getenv(cfg.CA.JoinTokenEnv),
+			TrustDomain:   cfg.CA.TrustDomain,
+		}
+	}
+	caInst, err := ca.NewOrLoad(ctx, opts)
+	if err != nil {
+		return nil, nil, err
+	}
+	return caInst, auth, nil
+}
+
+func defaultControlPlaneDNSNames(cfg *config.Config) []string {
+	ns := cfg.Kubernetes.Namespace
+	if ns == "" {
+		ns = "aigw-system"
+	}
+	return []string{
+		"localhost",
+		"control-plane",
+		"aigw-control-plane",
+		"aigw-control-plane." + ns + ".svc",
+		"aigw-control-plane." + ns + ".svc.cluster.local",
+		"aigw-aigw-control-plane." + ns + ".svc",
+		"aigw-aigw-control-plane." + ns + ".svc.cluster.local",
 	}
 }
 

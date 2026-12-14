@@ -1,0 +1,71 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "aigw.controlPlaneServiceName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: {{ include "aigw.controlPlaneServiceName" . }}
+    app.kubernetes.io/component: control-plane
+spec:
+  replicas: {{ .Values.controlPlane.replicaCount }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "aigw.controlPlaneServiceName" . }}
+      app.kubernetes.io/component: control-plane
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ include "aigw.controlPlaneServiceName" . }}
+        app.kubernetes.io/component: control-plane
+    spec:
+      serviceAccountName: {{ include "aigw.controlPlaneServiceName" . }}
+      containers:
+        - name: control-plane
+          image: "{{ .Values.controlPlane.image.repository }}:{{ .Values.controlPlane.image.tag }}"
+          imagePullPolicy: {{ .Values.controlPlane.image.pullPolicy }}
+          args:
+            - "-c"
+            - "/etc/aigw/control-plane.yaml"
+          env:
+            - name: AIGW_MODE
+              value: "k8s"
+            - name: AIGW_CRD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: AIGW_GATEWAY_SELECTOR
+              value: "app.kubernetes.io/name={{ include "aigw.gatewayServiceName" . }},app.kubernetes.io/component=gateway"
+{{- if .Values.controlPlane.postgres.dsnSecretName }}
+            - name: AIGW_POSTGRES_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.controlPlane.postgres.dsnSecretName }}
+                  key: {{ .Values.controlPlane.postgres.dsnSecretKey }}
+{{- end }}
+          ports:
+            - name: grpc-ads
+              containerPort: {{ .Values.controlPlane.service.adsPort }}
+            - name: grpc-ca
+              containerPort: {{ .Values.controlPlane.service.caPort }}
+            - name: http-api
+              containerPort: {{ .Values.controlPlane.service.httpPort }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http-api
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http-api
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          volumeMounts:
+            - name: config
+              mountPath: /etc/aigw
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "aigw.controlPlaneServiceName" . }}-config
