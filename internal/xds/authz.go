@@ -104,6 +104,45 @@ func resolveNodeGrant(requireMTLS bool, peerIDs []string, verified bool, nodeID 
 	return resolveNodeGrantWithPolicy(requireMTLS, TrustPolicy{}, peerIDs, verified, nodeID, grants)
 }
 
+// ResolveNodeGrantWithPolicy validates mTLS peer identities against either
+// explicit NodeGrants or a fallback SPIFFE TrustPolicy.
+func ResolveNodeGrantWithPolicy(requireMTLS bool, policy TrustPolicy, peerIDs []string, verified bool, nodeID string, grants []domain.NodeGrant) (*domain.NodeGrant, string, error) {
+	return resolveNodeGrantWithPolicy(requireMTLS, policy, peerIDs, verified, nodeID, grants)
+}
+
+// AuthorizePeerWithPolicy verifies that the calling gRPC peer is authorized by
+// either an explicit NodeGrant or the fallback SPIFFE TrustPolicy, without
+// requiring a specific node_id up front.
+func AuthorizePeerWithPolicy(requireMTLS bool, policy TrustPolicy, peerIDs []string, verified bool, grants []domain.NodeGrant) (string, error) {
+	if requireMTLS && !verified {
+		return "", status.Error(codes.PermissionDenied, "verified mTLS client certificate is required")
+	}
+	if len(grants) == 0 {
+		if policy.AllowSameCA {
+			if matched, ok := policy.isAllowed(peerIDs); ok {
+				return matched, nil
+			}
+			return "", status.Errorf(codes.PermissionDenied, "peer identities %v are not in allowed service accounts", peerIDs)
+		}
+		if len(peerIDs) > 0 {
+			return peerIDs[0], nil
+		}
+		return "", nil
+	}
+	if !verified {
+		return "", status.Error(codes.PermissionDenied, "verified mTLS client certificate is required for node authorization")
+	}
+	for _, g := range grants {
+		if slices.Contains(peerIDs, g.PeerIdentity) {
+			return g.PeerIdentity, nil
+		}
+	}
+	if matched, ok := policy.isAllowed(peerIDs); ok {
+		return matched, nil
+	}
+	return "", status.Errorf(codes.PermissionDenied, "peer identities %v have no matching node_grant", peerIDs)
+}
+
 func resolveNodeGrantWithPolicy(requireMTLS bool, policy TrustPolicy, peerIDs []string, verified bool, nodeID string, grants []domain.NodeGrant) (*domain.NodeGrant, string, error) {
 	if requireMTLS && !verified {
 		return nil, "", status.Error(codes.PermissionDenied, "verified mTLS client certificate is required")

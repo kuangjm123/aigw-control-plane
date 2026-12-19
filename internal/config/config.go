@@ -27,6 +27,9 @@ type Config struct {
 	Server struct {
 		ADSAddress            string `yaml:"ads_address"`
 		HTTPAddress           string `yaml:"http_address"`
+		UsageAddress          string `yaml:"usage_address"`
+		BillingAddress        string `yaml:"billing_address"`
+		SweepInterval         string `yaml:"sweep_interval"`
 		CompileDebounce       string `yaml:"compile_debounce"`
 		ReconcilePollInterval string `yaml:"reconcile_poll_interval"`
 	} `yaml:"server"`
@@ -49,8 +52,17 @@ type Config struct {
 	} `yaml:"crypto"`
 
 	Auth struct {
-		AdminTokenEnv    string `yaml:"admin_token_env"`
-		AllowInsecureDev bool   `yaml:"allow_insecure_dev"`
+		AdminTokenEnv     string `yaml:"admin_token_env"`
+		JWTSecretEnv      string `yaml:"jwt_secret_env"`
+		AllowInsecureDev  bool   `yaml:"allow_insecure_dev"`
+		AllowRegistration *bool  `yaml:"allow_registration"`
+		OIDC              *struct {
+			IssuerURL       string   `yaml:"issuer_url"`
+			ClientID        string   `yaml:"client_id"`
+			ClientSecretEnv string   `yaml:"client_secret_env"`
+			RedirectURL     string   `yaml:"redirect_url"`
+			Scopes          []string `yaml:"scopes"`
+		} `yaml:"oidc"`
 	} `yaml:"auth"`
 
 	GRPCTLS *struct {
@@ -98,7 +110,7 @@ func (c *Config) ApplyDefaults() {
 		c.InstanceID = host
 	}
 	if len(c.Components) == 0 {
-		c.Components = []string{"api", "ads"}
+		c.Components = []string{"api", "ads", "ingest"}
 	}
 	if c.Mode == "" {
 		if envMode := strings.TrimSpace(os.Getenv("AIGW_MODE")); envMode != "" {
@@ -127,6 +139,15 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.Server.HTTPAddress == "" {
 		c.Server.HTTPAddress = "0.0.0.0:18080"
+	}
+	if c.Server.UsageAddress == "" {
+		c.Server.UsageAddress = "0.0.0.0:18011"
+	}
+	if c.Server.BillingAddress == "" {
+		c.Server.BillingAddress = "0.0.0.0:18012"
+	}
+	if c.Server.SweepInterval == "" {
+		c.Server.SweepInterval = "10s"
 	}
 	if c.Server.CompileDebounce == "" {
 		c.Server.CompileDebounce = "150ms"
@@ -251,6 +272,15 @@ func (c *Config) ReconcilePollDuration() time.Duration {
 	d, err := time.ParseDuration(c.Server.ReconcilePollInterval)
 	if err != nil || d <= 0 {
 		return 15 * time.Second
+	}
+	return d
+}
+
+// SweepDuration parses Server.SweepInterval with a 10s default.
+func (c *Config) SweepDuration() time.Duration {
+	d, err := time.ParseDuration(c.Server.SweepInterval)
+	if err != nil || d <= 0 {
+		return 10 * time.Second
 	}
 	return d
 }

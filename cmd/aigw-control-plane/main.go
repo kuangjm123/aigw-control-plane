@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -32,13 +33,18 @@ import (
 	"aigw-control-plane/internal/crypto"
 	"aigw-control-plane/internal/domain"
 	"aigw-control-plane/internal/gitops"
+	"aigw-control-plane/internal/ingest"
 	"aigw-control-plane/internal/store"
 	"aigw-control-plane/internal/store/memory"
 	"aigw-control-plane/internal/store/postgres"
 	"aigw-control-plane/internal/validator"
 	"aigw-control-plane/internal/xds"
 	"aigw-control-plane/web"
+	aigwv1 "go-voy/api/aigw/v1"
 	cav1 "go-voy/api/ca/v1"
+	"go-voy/pkg/controlplane/ledger"
+	"go-voy/pkg/controlplane/reconcile"
+	"go-voy/pkg/stats"
 )
 
 func main() {
@@ -86,12 +92,21 @@ func main() {
 	requireMTLS := (cfg.GRPCTLS != nil && cfg.GRPCTLS.RequireClientCertificate) || cfg.CA.Enabled
 	xdsSrv := xds.NewServer(cfg.InstanceID, requireMTLS, cfgStore, comp)
 
+	ledgerStore, err := openLedgerStore(ctx, cfg, db)
+	if err != nil {
+		log.Fatalf("ledger store init: %v", err)
+	}
+	statsReg := stats.NewRegistry()
+	ingestSrv := ingest.NewServer(ledgerStore, cfgStore, requireMTLS, statsReg)
+
 	var (
-		adsGRPCSrv *grpc.Server
-		caGRPCSrv  *grpc.Server
-		certProv   *ca.ServerCertProvider
-		httpSrv    *http.Server
-		gwPodStore *crd.GatewayPodStore
+		adsGRPCSrv     *grpc.Server
+		usageGRPCSrv   *grpc.Server
+		billingGRPCSrv *grpc.Server
+		caGRPCSrv      *grpc.Server
+		certProv       *ca.ServerCertProvider
+		httpSrv        *http.Server
+		gwPodStore     *crd.GatewayPodStore
 	)
 
 	if cfg.CA.Enabled {
@@ -121,11 +136,13 @@ func main() {
 			}
 			allowedSAs = []string{ns + "/*"}
 		}
-		xdsSrv.SetTrustPolicy(xds.TrustPolicy{
+		trustPolicy := xds.TrustPolicy{
 			TrustDomain:            cfg.CA.TrustDomain,
 			AllowedServiceAccounts: allowedSAs,
 			AllowSameCA:            true,
-		})
+		}
+		xdsSrv.SetTrustPolicy(trustPolicy)
+		ingestSrv.SetTrustPolicy(trustPolicy)
 
 		caLn, err := net.Listen("tcp", cfg.CA.Address)
 		if err != nil {
@@ -146,20 +163,15 @@ func main() {
 		if err != nil {
 			log.Fatalf("k8s controller init: %v", err)
 		}
+		ctrl.EnableLeaderElection(cfg.InstanceID, "aigw-control-plane-leader")
 		gwPodStore = ctrl.GatewayPods()
 		go ctrl.Run(ctx, cfg.KubernetesPollDuration())
 	}
 
 	if cfg.HasComponent("ads") {
-		var grpcOpts []grpc.ServerOption
-		if certProv != nil {
-			grpcOpts = append(grpcOpts, grpc.Creds(credentials.NewTLS(certProv.TLSConfig(true))))
-		} else if cfg.GRPCTLS != nil {
-			creds, err := loadServerCreds(cfg.GRPCTLS.CAFile, cfg.GRPCTLS.CertFile, cfg.GRPCTLS.KeyFile, cfg.GRPCTLS.RequireClientCertificate)
-			if err != nil {
-				log.Fatalf("grpc tls: %v", err)
-			}
-			grpcOpts = append(grpcOpts, grpc.Creds(creds))
+		grpcOpts, err := buildGRPCServerOptions(cfg, certProv)
+		if err != nil {
+			log.Fatalf("grpc tls: %v", err)
 		}
 		adsLn, err := net.Listen("tcp", cfg.Server.ADSAddress)
 		if err != nil {
@@ -176,23 +188,84 @@ func main() {
 		}()
 	}
 
+	if cfg.HasComponent("ingest") {
+		grpcOpts, err := buildGRPCServerOptions(cfg, certProv)
+		if err != nil {
+			log.Fatalf("ingest grpc tls: %v", err)
+		}
+		usageLn, err := net.Listen("tcp", cfg.Server.UsageAddress)
+		if err != nil {
+			log.Fatalf("listen usage %s: %v", cfg.Server.UsageAddress, err)
+		}
+		billingLn, err := net.Listen("tcp", cfg.Server.BillingAddress)
+		if err != nil {
+			log.Fatalf("listen billing %s: %v", cfg.Server.BillingAddress, err)
+		}
+		usageGRPCSrv = grpc.NewServer(grpcOpts...)
+		aigwv1.RegisterUsageIngestServer(usageGRPCSrv, ingestSrv)
+		billingGRPCSrv = grpc.NewServer(grpcOpts...)
+		aigwv1.RegisterBillingIngestServer(billingGRPCSrv, ingestSrv)
+
+		go func() {
+			if err := usageGRPCSrv.Serve(usageLn); err != nil {
+				log.Printf("usage ingest server stopped: %v", err)
+			}
+		}()
+		go func() {
+			if err := billingGRPCSrv.Serve(billingLn); err != nil {
+				log.Printf("billing ingest server stopped: %v", err)
+			}
+		}()
+		go reconcile.NewSweeper(ledgerStore, statsReg).Run(ctx, cfg.SweepDuration())
+	}
+
 	if cfg.HasComponent("api") {
 		adminToken := os.Getenv(cfg.Auth.AdminTokenEnv)
-		jwtMgr := auth.NewJWTManager([]byte(adminToken), 15*time.Minute)
+		jwtEnv := cfg.Auth.JWTSecretEnv
+		if jwtEnv == "" {
+			jwtEnv = "AIGW_JWT_SECRET"
+		}
+		jwtSecret := os.Getenv(jwtEnv)
+		if jwtSecret == "" {
+			jwtSecret = adminToken
+		}
+		jwtMgr := auth.NewJWTManager([]byte(jwtSecret), 15*time.Minute)
+		var oidcProv auth.OIDCProvider
+		if cfg.Auth.OIDC != nil && cfg.Auth.OIDC.IssuerURL != "" {
+			var clientSecret string
+			if cfg.Auth.OIDC.ClientSecretEnv != "" {
+				clientSecret = os.Getenv(cfg.Auth.OIDC.ClientSecretEnv)
+			}
+			p, err := auth.NewGenericOIDCProvider(auth.OIDCConfig{
+				IssuerURL:    cfg.Auth.OIDC.IssuerURL,
+				ClientID:     cfg.Auth.OIDC.ClientID,
+				ClientSecret: clientSecret,
+				RedirectURL:  cfg.Auth.OIDC.RedirectURL,
+				Scopes:       cfg.Auth.OIDC.Scopes,
+			})
+			if err != nil {
+				log.Fatalf("oidc init: %v", err)
+			}
+			oidcProv = p
+		}
 		seedBootstrapAdmin(ctx, cfgStore)
 		apiSrv := adminapi.NewServer(adminapi.Options{
-			Store:            cfgStore,
-			Validator:        val,
-			Keys:             keyRing,
-			XDS:              xdsSrv,
-			JWT:              jwtMgr,
-			GitOps:           gitops.NewEngine(cfgStore, val),
-			UIHandler:        web.Handler(),
-			DB:               db,
-			AdminToken:       adminToken,
-			AllowInsecureDev: cfg.Auth.AllowInsecureDev,
-			K8sMode:          cfg.IsKubernetesMode(),
-			GatewayPods:      gwPodStore,
+			Store:             cfgStore,
+			Ledger:            ledgerStore,
+			Stats:             statsReg,
+			Validator:         val,
+			Keys:              keyRing,
+			XDS:               xdsSrv,
+			JWT:               jwtMgr,
+			OIDC:              oidcProv,
+			GitOps:            gitops.NewEngine(cfgStore, val),
+			UIHandler:         web.Handler(),
+			DB:                db,
+			AdminToken:        adminToken,
+			AllowInsecureDev:  cfg.Auth.AllowInsecureDev,
+			AllowRegistration: cfg.Auth.AllowRegistration,
+			K8sMode:           cfg.IsKubernetesMode(),
+			GatewayPods:       gwPodStore,
 		})
 		httpLn, err := net.Listen("tcp", cfg.Server.HTTPAddress)
 		if err != nil {
@@ -214,14 +287,20 @@ func main() {
 	if db != nil {
 		mode = "postgres"
 	}
-	log.Printf("aigw-control-plane started: instance=%s mode=%s k8s_mode=%v components=%v ads=%s http=%s",
-		cfg.InstanceID, mode, cfg.IsKubernetesMode(), cfg.Components, cfg.Server.ADSAddress, cfg.Server.HTTPAddress)
+	log.Printf("aigw-control-plane started: instance=%s mode=%s k8s_mode=%v components=%v ads=%s usage=%s billing=%s http=%s",
+		cfg.InstanceID, mode, cfg.IsKubernetesMode(), cfg.Components, cfg.Server.ADSAddress, cfg.Server.UsageAddress, cfg.Server.BillingAddress, cfg.Server.HTTPAddress)
 
 	<-ctx.Done()
 	if httpSrv != nil {
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = httpSrv.Shutdown(shutCtx)
 		cancel()
+	}
+	if usageGRPCSrv != nil {
+		usageGRPCSrv.GracefulStop()
+	}
+	if billingGRPCSrv != nil {
+		billingGRPCSrv.GracefulStop()
 	}
 	if adsGRPCSrv != nil {
 		adsGRPCSrv.GracefulStop()
@@ -240,7 +319,8 @@ func initControlPlaneCA(ctx context.Context, cfg *config.Config) (*ca.CA, ca.Aut
 	if cfg.IsKubernetesMode() {
 		host := os.Getenv("KUBERNETES_SERVICE_HOST")
 		port := os.Getenv("KUBERNETES_SERVICE_PORT")
-		tokBytes, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/token")
+		const saTokenFile = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+		tokBytes, err := os.ReadFile(saTokenFile)
 		if err != nil {
 			return nil, nil, fmt.Errorf("read serviceaccount token: %w", err)
 		}
@@ -251,9 +331,10 @@ func initControlPlaneCA(ctx context.Context, cfg *config.Config) (*ca.CA, ca.Aut
 		pool := x509.NewCertPool()
 		pool.AppendCertsFromPEM(caBytes)
 		k8sCfg := &ca.K8sSyncConfig{
-			APIServerURL: "https://" + host + ":" + port,
-			BearerToken:  string(tokBytes),
-			Namespace:    cfg.Kubernetes.Namespace,
+			APIServerURL:    "https://" + host + ":" + port,
+			BearerToken:     strings.TrimSpace(string(tokBytes)),
+			BearerTokenFile: saTokenFile,
+			Namespace:       cfg.Kubernetes.Namespace,
 			HTTPClient: &http.Client{
 				Timeout:   10 * time.Second,
 				Transport: &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool}},
@@ -385,6 +466,35 @@ func openStore(ctx context.Context, cfg *config.Config) (store.ConfigStore, <-ch
 		return nil, nil, nil, nil, fmt.Errorf("listen postgres changes: %w", err)
 	}
 	return pgStore, ch, db, db.Close, nil
+}
+
+func openLedgerStore(ctx context.Context, cfg *config.Config, db *sql.DB) (ledger.LedgerStore, error) {
+	if db == nil {
+		return ledger.NewMemoryStore(), nil
+	}
+	pgLedger := ledger.NewPostgresStore(db)
+	if cfg.PostgresAutoMigrate() {
+		migCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		if err := pgLedger.InitSchema(migCtx); err != nil {
+			return nil, fmt.Errorf("init ledger schema: %w", err)
+		}
+	}
+	return pgLedger, nil
+}
+
+func buildGRPCServerOptions(cfg *config.Config, certProv *ca.ServerCertProvider) ([]grpc.ServerOption, error) {
+	if certProv != nil {
+		return []grpc.ServerOption{grpc.Creds(credentials.NewTLS(certProv.TLSConfig(true)))}, nil
+	}
+	if cfg.GRPCTLS != nil {
+		creds, err := loadServerCreds(cfg.GRPCTLS.CAFile, cfg.GRPCTLS.CertFile, cfg.GRPCTLS.KeyFile, cfg.GRPCTLS.RequireClientCertificate)
+		if err != nil {
+			return nil, err
+		}
+		return []grpc.ServerOption{grpc.Creds(creds)}, nil
+	}
+	return nil, nil
 }
 
 func loadServerCreds(caFile, certFile, keyFile string, requireClient bool) (credentials.TransportCredentials, error) {

@@ -22,13 +22,19 @@ controlPlane:
   components:
     - api
     - ads
+    - ingest
     - crd
   postgres:
     dsnSecretName: ""
     dsnSecretKey: dsn
     require: false
   auth:
-    allowInsecureDev: true
+    allowInsecureDev: false
+    allowRegistration: false
+    existingSecretName: "" # Optional K8s Secret with keys: master-key, admin-token, jwt-secret
+    masterKeySecretKey: master-key
+    adminTokenSecretKey: admin-token
+    jwtSecretKey: jwt-secret
 
 gateway:
   replicaCount: 2
@@ -57,5 +63,6 @@ gateway:
       - "*.openai.azure.com"
       - api.anthropic.com
     blockPrivateIPs: true
+    requireAuth: true
     maxFallbackAttempts: 5
     maxRetryAfter: 5s

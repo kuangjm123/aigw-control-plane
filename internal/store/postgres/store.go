@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -95,16 +96,86 @@ func (s *Store) ListenChanges(ctx context.Context) (<-chan int64, error) {
 	return ch, nil
 }
 
+type pgSnapshotVK struct {
+	domain.VirtualKey
+	VerifierDigest []byte `json:"verifier_digest"`
+}
+
+type pgSnapshotBundle struct {
+	Teams             []domain.Team            `json:"teams"`
+	TeamMembers       []domain.TeamMember      `json:"team_members"`
+	VirtualKeys       []pgSnapshotVK           `json:"virtual_keys"`
+	Clusters          []domain.Cluster         `json:"clusters"`
+	ProviderPools     []domain.ProviderPool    `json:"provider_pools"`
+	FallbackPolicies  []domain.FallbackPolicy  `json:"fallback_policies"`
+	RateLimitPolicies []domain.RateLimitPolicy `json:"rate_limit_policies"`
+	QuotaPolicies     []domain.QuotaPolicy     `json:"quota_policies"`
+	RouteConfigs      []domain.RouteConfig     `json:"route_configs"`
+	NodeGrants        []domain.NodeGrant       `json:"node_grants"`
+}
+
+func nonNilStrings(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
+}
+
+func captureSnapshotJSONTx(ctx context.Context, tx *sql.Tx) ([]byte, error) {
+	b := pgSnapshotBundle{}
+	var err error
+	if b.Teams, err = queryTeams(ctx, tx); err != nil {
+		return nil, err
+	}
+	if b.TeamMembers, err = queryTeamMembers(ctx, tx, ""); err != nil {
+		return nil, err
+	}
+	vks, err := queryVirtualKeys(ctx, tx, "", true)
+	if err != nil {
+		return nil, err
+	}
+	b.VirtualKeys = make([]pgSnapshotVK, len(vks))
+	for i, vk := range vks {
+		b.VirtualKeys[i] = pgSnapshotVK{VirtualKey: vk, VerifierDigest: vk.VerifierDigest}
+	}
+	if b.Clusters, err = queryClusters(ctx, tx); err != nil {
+		return nil, err
+	}
+	if b.ProviderPools, err = queryPools(ctx, tx); err != nil {
+		return nil, err
+	}
+	if b.FallbackPolicies, err = queryFallbacks(ctx, tx); err != nil {
+		return nil, err
+	}
+	if b.RateLimitPolicies, err = queryRateLimits(ctx, tx); err != nil {
+		return nil, err
+	}
+	if b.QuotaPolicies, err = queryQuotas(ctx, tx); err != nil {
+		return nil, err
+	}
+	if b.RouteConfigs, err = queryRoutes(ctx, tx); err != nil {
+		return nil, err
+	}
+	if b.NodeGrants, err = queryNodeGrants(ctx, tx); err != nil {
+		return nil, err
+	}
+	return json.Marshal(b)
+}
+
 func bumpRevisionTx(ctx context.Context, tx *sql.Tx, actor, source, summary string) (int64, error) {
 	if source == "" {
 		source = "UI_API"
 	}
+	snapJSON, err := captureSnapshotJSONTx(ctx, tx)
+	if err != nil {
+		return 0, fmt.Errorf("capture snapshot bundle: %w", err)
+	}
 	var rev int64
 	if err := tx.QueryRowContext(ctx, `
-		INSERT INTO config_revisions (actor, source, summary)
-		VALUES ($1, $2, $3)
+		INSERT INTO config_revisions (actor, source, summary, snapshot_bundle_json)
+		VALUES ($1, $2, $3, $4::jsonb)
 		RETURNING revision
-	`, actor, source, summary).Scan(&rev); err != nil {
+	`, actor, source, summary, string(snapJSON)).Scan(&rev); err != nil {
 		return 0, err
 	}
 	if _, err := tx.ExecContext(ctx, `SELECT pg_notify($1, $2)`, notifyChannel, strconv.FormatInt(rev, 10)); err != nil {
@@ -442,12 +513,15 @@ func queryVirtualKeys(ctx context.Context, q queryable, teamID string, includeDi
 		var vk domain.VirtualKey
 		var digest []byte
 		var exp sql.NullTime
+		var allowedModels, allowedRoutes pgTextArray
 		if err := rows.Scan(&vk.KeyID, &vk.DisplayName, &vk.TeamID, &vk.MemberID, &vk.Status,
 			&vk.VerifierAlgorithm, &vk.VerifierVersion, &vk.VerifierSecretName, &digest,
-			&vk.AllowedModels, &vk.AllowedRoutes, &vk.RateLimitPolicy, &vk.QuotaPolicy,
+			&allowedModels, &allowedRoutes, &vk.RateLimitPolicy, &vk.QuotaPolicy,
 			&exp, &vk.Version, &vk.CreatedAt, &vk.UpdatedAt); err != nil {
 			return nil, err
 		}
+		vk.AllowedModels = []string(allowedModels)
+		vk.AllowedRoutes = []string(allowedRoutes)
 		if includeDigest {
 			vk.VerifierDigest = digest
 		}
@@ -467,6 +541,7 @@ func (s *Store) ListVirtualKeys(ctx context.Context, teamID string) ([]domain.Vi
 func (s *Store) GetVirtualKey(ctx context.Context, keyID string) (*domain.VirtualKey, error) {
 	var vk domain.VirtualKey
 	var exp sql.NullTime
+	var allowedModels, allowedRoutes pgTextArray
 	err := s.db.QueryRowContext(ctx, `
 		SELECT key_id, display_name, team_id, member_id, status, verifier_algorithm, verifier_version,
 		       verifier_secret_name, verifier_digest, allowed_models, allowed_routes,
@@ -474,8 +549,10 @@ func (s *Store) GetVirtualKey(ctx context.Context, keyID string) (*domain.Virtua
 		FROM virtual_keys WHERE key_id = $1
 	`, keyID).Scan(&vk.KeyID, &vk.DisplayName, &vk.TeamID, &vk.MemberID, &vk.Status,
 		&vk.VerifierAlgorithm, &vk.VerifierVersion, &vk.VerifierSecretName, &vk.VerifierDigest,
-		&vk.AllowedModels, &vk.AllowedRoutes, &vk.RateLimitPolicy, &vk.QuotaPolicy,
+		&allowedModels, &allowedRoutes, &vk.RateLimitPolicy, &vk.QuotaPolicy,
 		&exp, &vk.Version, &vk.CreatedAt, &vk.UpdatedAt)
+	vk.AllowedModels = []string(allowedModels)
+	vk.AllowedRoutes = []string(allowedRoutes)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, store.ErrNotFound
 	}
@@ -524,7 +601,7 @@ func (s *Store) UpsertVirtualKey(ctx context.Context, vk domain.VirtualKey, acto
 			updated_at = NOW()
 		RETURNING version, created_at, updated_at
 	`, vk.KeyID, vk.DisplayName, vk.TeamID, vk.MemberID, vk.Status, vk.VerifierAlgorithm, vk.VerifierVersion,
-		vk.VerifierSecretName, vk.VerifierDigest, vk.AllowedModels, vk.AllowedRoutes,
+		vk.VerifierSecretName, vk.VerifierDigest, nonNilStrings(vk.AllowedModels), nonNilStrings(vk.AllowedRoutes),
 		nullableStr(vk.RateLimitPolicy), nullableStr(vk.QuotaPolicy), vk.ExpiresAt).
 		Scan(&vk.Version, &vk.CreatedAt, &vk.UpdatedAt)
 	if err != nil {
@@ -970,12 +1047,15 @@ func queryFallbacks(ctx context.Context, q queryable) ([]domain.FallbackPolicy, 
 	for rows.Next() {
 		var f domain.FallbackPolicy
 		var tt, pt, mr sql.NullInt64
-		var codes []int32
-		if err := rows.Scan(&f.Name, &f.Triggers, &f.TargetRefs, &f.MaxAttempts, &tt, &pt,
+		var triggers, targetRefs pgTextArray
+		var codes pgInt32Array
+		if err := rows.Scan(&f.Name, &triggers, &targetRefs, &f.MaxAttempts, &tt, &pt,
 			&f.RespectRetryAfter, &mr, &f.AllowRetryNonIdempotent, &codes,
 			&f.Source, &f.SourceRef, &f.Version, &f.CreatedAt, &f.UpdatedAt); err != nil {
 			return nil, err
 		}
+		f.Triggers = []string(triggers)
+		f.TargetRefs = []string(targetRefs)
 		if tt.Valid {
 			v := tt.Int64
 			f.TotalTimeoutMs = &v
@@ -1003,15 +1083,18 @@ func (s *Store) ListFallbackPolicies(ctx context.Context) ([]domain.FallbackPoli
 func (s *Store) GetFallbackPolicy(ctx context.Context, name string) (*domain.FallbackPolicy, error) {
 	var f domain.FallbackPolicy
 	var tt, pt, mr sql.NullInt64
-	var codes []int32
+	var triggers, targetRefs pgTextArray
+	var codes pgInt32Array
 	err := s.db.QueryRowContext(ctx, `
 		SELECT name, triggers, target_refs, max_attempts, total_timeout_ms, per_try_timeout_ms,
 		       respect_retry_after, max_retry_after_ms, allow_retry_non_idempotent, retriable_status_codes,
 		       source, source_ref, version, created_at, updated_at
 		FROM fallback_policies WHERE name = $1
-	`, name).Scan(&f.Name, &f.Triggers, &f.TargetRefs, &f.MaxAttempts, &tt, &pt,
+	`, name).Scan(&f.Name, &triggers, &targetRefs, &f.MaxAttempts, &tt, &pt,
 		&f.RespectRetryAfter, &mr, &f.AllowRetryNonIdempotent, &codes,
 		&f.Source, &f.SourceRef, &f.Version, &f.CreatedAt, &f.UpdatedAt)
+	f.Triggers = []string(triggers)
+	f.TargetRefs = []string(targetRefs)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, store.ErrNotFound
 	}
@@ -1070,7 +1153,7 @@ func (s *Store) UpsertFallbackPolicy(ctx context.Context, f domain.FallbackPolic
 			version = fallback_policies.version + 1,
 			updated_at = NOW()
 		RETURNING version, created_at, updated_at
-	`, f.Name, f.Triggers, f.TargetRefs, f.MaxAttempts, f.TotalTimeoutMs, f.PerTryTimeoutMs,
+	`, f.Name, nonNilStrings(f.Triggers), nonNilStrings(f.TargetRefs), f.MaxAttempts, f.TotalTimeoutMs, f.PerTryTimeoutMs,
 		f.RespectRetryAfter, f.MaxRetryAfterMs, f.AllowRetryNonIdempotent, codes, f.Source, f.SourceRef).
 		Scan(&f.Version, &f.CreatedAt, &f.UpdatedAt)
 	if err != nil {
@@ -1461,10 +1544,16 @@ func queryNodeGrants(ctx context.Context, q queryable) ([]domain.NodeGrant, erro
 	var out []domain.NodeGrant
 	for rows.Next() {
 		var g domain.NodeGrant
-		if err := rows.Scan(&g.GrantID, &g.PeerIdentity, &g.AllowedNodeIDs, &g.AllowedTeams, &g.AllowedClusters,
-			&g.RouteConfigNames, &g.ListenerSecrets, &g.Description, &g.Source, &g.SourceRef, &g.Version, &g.CreatedAt, &g.UpdatedAt); err != nil {
+		var nodeIDs, teams, clusters, routes, secrets pgTextArray
+		if err := rows.Scan(&g.GrantID, &g.PeerIdentity, &nodeIDs, &teams, &clusters,
+			&routes, &secrets, &g.Description, &g.Source, &g.SourceRef, &g.Version, &g.CreatedAt, &g.UpdatedAt); err != nil {
 			return nil, err
 		}
+		g.AllowedNodeIDs = []string(nodeIDs)
+		g.AllowedTeams = []string(teams)
+		g.AllowedClusters = []string(clusters)
+		g.RouteConfigNames = []string(routes)
+		g.ListenerSecrets = []string(secrets)
 		out = append(out, g)
 	}
 	return out, rows.Err()
@@ -1476,12 +1565,18 @@ func (s *Store) ListNodeGrants(ctx context.Context) ([]domain.NodeGrant, error) 
 
 func (s *Store) GetNodeGrant(ctx context.Context, grantID string) (*domain.NodeGrant, error) {
 	var g domain.NodeGrant
+	var nodeIDs, teams, clusters, routes, secrets pgTextArray
 	err := s.db.QueryRowContext(ctx, `
 		SELECT grant_id, peer_identity, allowed_node_ids, allowed_teams, allowed_clusters,
 		       route_config_names, listener_secrets, description, source, source_ref, version, created_at, updated_at
 		FROM node_grants WHERE grant_id = $1
-	`, grantID).Scan(&g.GrantID, &g.PeerIdentity, &g.AllowedNodeIDs, &g.AllowedTeams, &g.AllowedClusters,
-		&g.RouteConfigNames, &g.ListenerSecrets, &g.Description, &g.Source, &g.SourceRef, &g.Version, &g.CreatedAt, &g.UpdatedAt)
+	`, grantID).Scan(&g.GrantID, &g.PeerIdentity, &nodeIDs, &teams, &clusters,
+		&routes, &secrets, &g.Description, &g.Source, &g.SourceRef, &g.Version, &g.CreatedAt, &g.UpdatedAt)
+	g.AllowedNodeIDs = []string(nodeIDs)
+	g.AllowedTeams = []string(teams)
+	g.AllowedClusters = []string(clusters)
+	g.RouteConfigNames = []string(routes)
+	g.ListenerSecrets = []string(secrets)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, store.ErrNotFound
 	}
@@ -1518,8 +1613,8 @@ func (s *Store) UpsertNodeGrant(ctx context.Context, g domain.NodeGrant, actor s
 			version = node_grants.version + 1,
 			updated_at = NOW()
 		RETURNING version, created_at, updated_at
-	`, g.GrantID, g.PeerIdentity, g.AllowedNodeIDs, g.AllowedTeams, g.AllowedClusters,
-		g.RouteConfigNames, g.ListenerSecrets, g.Description, g.Source, g.SourceRef).
+	`, g.GrantID, g.PeerIdentity, nonNilStrings(g.AllowedNodeIDs), nonNilStrings(g.AllowedTeams), nonNilStrings(g.AllowedClusters),
+		nonNilStrings(g.RouteConfigNames), nonNilStrings(g.ListenerSecrets), g.Description, g.Source, g.SourceRef).
 		Scan(&g.Version, &g.CreatedAt, &g.UpdatedAt)
 	if err != nil {
 		return nil, err
@@ -1689,7 +1784,7 @@ func (s *Store) CreateAPIToken(ctx context.Context, tok domain.APIToken) (*domai
 		INSERT INTO cp_api_tokens (token_id, user_id, name, token_hash, scopes, expires_at)
 		VALUES ($1,$2,$3,$4,$5,$6)
 		RETURNING created_at
-	`, tok.TokenID, tok.UserID, tok.Name, tok.TokenHash, tok.Scopes, tok.ExpiresAt).Scan(&tok.CreatedAt)
+	`, tok.TokenID, tok.UserID, tok.Name, tok.TokenHash, nonNilStrings(tok.Scopes), tok.ExpiresAt).Scan(&tok.CreatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -1701,10 +1796,12 @@ func (s *Store) CreateAPIToken(ctx context.Context, tok domain.APIToken) (*domai
 func (s *Store) GetAPITokenByHash(ctx context.Context, hash []byte) (*domain.APIToken, error) {
 	var tok domain.APIToken
 	var exp, lastUsed, revoked sql.NullTime
+	var scopes pgTextArray
 	err := s.db.QueryRowContext(ctx, `
 		SELECT token_id, user_id, name, token_hash, scopes, expires_at, last_used_at, revoked_at, created_at
 		FROM cp_api_tokens WHERE token_hash = $1
-	`, hash).Scan(&tok.TokenID, &tok.UserID, &tok.Name, &tok.TokenHash, &tok.Scopes, &exp, &lastUsed, &revoked, &tok.CreatedAt)
+	`, hash).Scan(&tok.TokenID, &tok.UserID, &tok.Name, &tok.TokenHash, &scopes, &exp, &lastUsed, &revoked, &tok.CreatedAt)
+	tok.Scopes = []string(scopes)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, store.ErrNotFound
 	}
@@ -1740,9 +1837,11 @@ func (s *Store) ListAPITokens(ctx context.Context, userID string) ([]domain.APIT
 	for rows.Next() {
 		var tok domain.APIToken
 		var exp, lastUsed, revoked sql.NullTime
-		if err := rows.Scan(&tok.TokenID, &tok.UserID, &tok.Name, &tok.Scopes, &exp, &lastUsed, &revoked, &tok.CreatedAt); err != nil {
+		var scopes pgTextArray
+		if err := rows.Scan(&tok.TokenID, &tok.UserID, &tok.Name, &scopes, &exp, &lastUsed, &revoked, &tok.CreatedAt); err != nil {
 			return nil, err
 		}
+		tok.Scopes = []string(scopes)
 		if exp.Valid {
 			t := exp.Time
 			tok.ExpiresAt = &t
@@ -1775,7 +1874,7 @@ func (s *Store) RevokeAPIToken(ctx context.Context, tokenID, userID string) erro
 
 func (s *Store) AppendAuditLog(ctx context.Context, entry domain.AuditLog) error {
 	diffJSON, _ := json.Marshal(entry.DiffRedacted)
-	if len(diffJSON) == 0 {
+	if string(diffJSON) == "null" {
 		diffJSON = []byte("{}")
 	}
 	_, err := s.db.ExecContext(ctx, `
@@ -1814,5 +1913,171 @@ func (s *Store) ListAuditLogs(ctx context.Context, teamID string, limit int) ([]
 }
 
 func (s *Store) RollbackToRevision(ctx context.Context, revision int64, actor string) (int64, error) {
-	return 0, fmt.Errorf("%w: postgres snapshot rollback requires snapshot_bundle_json", store.ErrNotFound)
+	var rawSnap sql.NullString
+	err := s.db.QueryRowContext(ctx, `SELECT snapshot_bundle_json::text FROM config_revisions WHERE revision = $1`, revision).Scan(&rawSnap)
+	if errors.Is(err, sql.ErrNoRows) || !rawSnap.Valid || strings.TrimSpace(rawSnap.String) == "" {
+		return 0, fmt.Errorf("%w: revision %d snapshot not available", store.ErrNotFound, revision)
+	}
+	if err != nil {
+		return 0, err
+	}
+	var snap pgSnapshotBundle
+	if err := json.Unmarshal([]byte(rawSnap.String), &snap); err != nil {
+		return 0, fmt.Errorf("decode revision %d snapshot: %w", revision, err)
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Clear mutable config tables in FK-safe dependency order (preserving secrets, users, and secret-owned teams).
+	for _, tbl := range []string{
+		"route_configs",
+		"fallback_policies",
+		"provider_pools",
+		"virtual_keys",
+		"team_members",
+		"node_grants",
+		"clusters",
+		"rate_limit_policies",
+		"quota_policies",
+	} {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM "+tbl); err != nil {
+			return 0, fmt.Errorf("rollback clear %s: %w", tbl, err)
+		}
+	}
+
+	// Re-insert/upsert teams without violating secrets.owner_team_id FK.
+	teamIDs := make([]string, 0, len(snap.Teams))
+	for _, t := range snap.Teams {
+		teamIDs = append(teamIDs, t.TeamID)
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO teams (team_id, display_name, status, default_rate_limit_policy, default_quota_policy, source, source_ref, version)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+			ON CONFLICT (team_id) DO UPDATE SET
+				display_name = EXCLUDED.display_name,
+				status = EXCLUDED.status,
+				default_rate_limit_policy = EXCLUDED.default_rate_limit_policy,
+				default_quota_policy = EXCLUDED.default_quota_policy,
+				source = EXCLUDED.source,
+				source_ref = EXCLUDED.source_ref,
+				version = EXCLUDED.version,
+				updated_at = NOW()
+		`, t.TeamID, t.DisplayName, t.Status, t.DefaultRateLimitPolicy, t.DefaultQuotaPolicy, defaultSource(t.Source), t.SourceRef, max(int64(1), t.Version)); err != nil {
+			return 0, err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM teams
+		WHERE NOT (team_id = ANY($1))
+		  AND team_id NOT IN (SELECT DISTINCT owner_team_id FROM secrets WHERE owner_team_id IS NOT NULL)
+	`, nonNilStrings(teamIDs)); err != nil {
+		return 0, fmt.Errorf("rollback prune teams: %w", err)
+	}
+	for _, m := range snap.TeamMembers {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO team_members (team_id, member_id, user_id, role, status, source, source_ref, version)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+		`, m.TeamID, m.MemberID, m.UserID, m.Role, m.Status, defaultSource(m.Source), m.SourceRef, max(int64(1), m.Version)); err != nil {
+			return 0, err
+		}
+	}
+	for _, rl := range snap.RateLimitPolicies {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO rate_limit_policies (name, scope, qpm, tpm, concurrency, failure_mode, operation_timeout_ms, estimation, backend, source, source_ref, version)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+		`, rl.Name, rl.Scope, rl.QPM, rl.TPM, rl.Concurrency, rl.FailureMode, rl.OperationTimeoutMs, rl.Estimation, rl.Backend, defaultSource(rl.Source), rl.SourceRef, max(int64(1), rl.Version)); err != nil {
+			return 0, err
+		}
+	}
+	for _, qp := range snap.QuotaPolicies {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO quota_policies (name, period, timezone, unit, currency, hard_limit, soft_limit, max_reservation, failure_mode, source, source_ref, version)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+		`, qp.Name, qp.Period, qp.Timezone, qp.Unit, qp.Currency, qp.HardLimit, qp.SoftLimit, qp.MaxReservation, qp.FailureMode, defaultSource(qp.Source), qp.SourceRef, max(int64(1), qp.Version)); err != nil {
+			return 0, err
+		}
+	}
+	for _, c := range snap.Clusters {
+		epJSON, _ := json.Marshal(c.Endpoints)
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO clusters (name, discovery_type, eds_service_name, lb_policy, connect_timeout_ms, max_connections, max_requests_per_conn, tls_enabled, tls_sni, tls_client_cert_secret, tls_validation_secret, ai_provider, ai_base_url, ai_api_style, ai_supports_streaming, endpoints_json, source, source_ref, version)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb,$17,$18,$19)
+		`, c.Name, c.DiscoveryType, c.EDSServiceName, c.LBPolicy, c.ConnectTimeoutMs, c.MaxConnections, c.MaxRequestsPerConn, c.TLSEnabled, c.TLSSNI, nullableStr(c.TLSClientCertSecret), nullableStr(c.TLSValidationSecret), c.AIProvider, c.AIBaseURL, c.AIAPIStyle, c.AISupportsStreaming, string(epJSON), defaultSource(c.Source), c.SourceRef, max(int64(1), c.Version)); err != nil {
+			return 0, err
+		}
+	}
+	for _, vk := range snap.VirtualKeys {
+		digest := vk.VerifierDigest
+		if len(digest) != 32 {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO virtual_keys (key_id, display_name, team_id, member_id, status, verifier_algorithm, verifier_version, verifier_secret_name, verifier_digest, allowed_models, allowed_routes, rate_limit_policy, quota_policy, expires_at, version)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+		`, vk.KeyID, vk.DisplayName, vk.TeamID, vk.MemberID, vk.Status, vk.VerifierAlgorithm, vk.VerifierVersion, vk.VerifierSecretName, digest, nonNilStrings(vk.AllowedModels), nonNilStrings(vk.AllowedRoutes), nullableStr(vk.RateLimitPolicy), nullableStr(vk.QuotaPolicy), vk.ExpiresAt, max(int64(1), vk.Version)); err != nil {
+			return 0, err
+		}
+	}
+	for _, p := range snap.ProviderPools {
+		tJSON, _ := json.Marshal(p.Targets)
+		var cdArg any
+		if p.Cooldown != nil {
+			b, _ := json.Marshal(p.Cooldown)
+			cdArg = string(b)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO provider_pools (name, selection, targets_json, cooldown_json, source, source_ref, version)
+			VALUES ($1,$2,$3::jsonb,$4::jsonb,$5,$6,$7)
+		`, p.Name, p.Selection, string(tJSON), cdArg, defaultSource(p.Source), p.SourceRef, max(int64(1), p.Version)); err != nil {
+			return 0, err
+		}
+	}
+	for _, f := range snap.FallbackPolicies {
+		codes := make([]int32, 0, len(f.RetriableStatusCodes))
+		for _, c := range f.RetriableStatusCodes {
+			codes = append(codes, int32(c))
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO fallback_policies (name, triggers, target_refs, max_attempts, total_timeout_ms, per_try_timeout_ms, respect_retry_after, max_retry_after_ms, allow_retry_non_idempotent, retriable_status_codes, source, source_ref, version)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+		`, f.Name, nonNilStrings(f.Triggers), nonNilStrings(f.TargetRefs), f.MaxAttempts, f.TotalTimeoutMs, f.PerTryTimeoutMs, f.RespectRetryAfter, f.MaxRetryAfterMs, f.AllowRetryNonIdempotent, codes, defaultSource(f.Source), f.SourceRef, max(int64(1), f.Version)); err != nil {
+			return 0, err
+		}
+	}
+	for _, rc := range snap.RouteConfigs {
+		vhJSON, _ := json.Marshal(rc.VirtualHosts)
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO route_configs (name, virtual_hosts_json, source, source_ref, version)
+			VALUES ($1,$2::jsonb,$3,$4,$5)
+		`, rc.Name, string(vhJSON), defaultSource(rc.Source), rc.SourceRef, max(int64(1), rc.Version)); err != nil {
+			return 0, err
+		}
+	}
+	for _, g := range snap.NodeGrants {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO node_grants (grant_id, peer_identity, allowed_node_ids, allowed_teams, allowed_clusters, route_config_names, listener_secrets, description, source, source_ref, version)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+		`, g.GrantID, g.PeerIdentity, nonNilStrings(g.AllowedNodeIDs), nonNilStrings(g.AllowedTeams), nonNilStrings(g.AllowedClusters), nonNilStrings(g.RouteConfigNames), nonNilStrings(g.ListenerSecrets), g.Description, defaultSource(g.Source), g.SourceRef, max(int64(1), g.Version)); err != nil {
+			return 0, err
+		}
+	}
+
+	newRev, err := bumpRevisionTx(ctx, tx, actor, "ROLLBACK", fmt.Sprintf("rollback to revision %d", revision))
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return newRev, nil
+}
+
+func defaultSource(s string) string {
+	if s == "" {
+		return "UI_API"
+	}
+	return s
 }

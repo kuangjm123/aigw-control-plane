@@ -9,10 +9,21 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
 
 	"go-voy/pkg/aigw"
 
 	"aigw-control-plane/internal/crypto"
+	"aigw-control-plane/internal/store"
 	"aigw-control-plane/internal/store/memory"
 	"aigw-control-plane/internal/validator"
 )
@@ -175,4 +186,199 @@ func TestControllerSyncsGatewayPods(t *testing.T) {
 	if pods[0].Name != "aigw-gateway-7d9c4b-xyz" || pods[0].PodIP != "10.244.1.15" || !pods[0].Ready {
 		t.Fatalf("unexpected gateway pod: %+v", pods[0])
 	}
+}
+
+func TestInformerControllerWatchesAllCRDsAndDeletes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	st := memory.New()
+	keys, _ := crypto.NewEphemeralKeyRing()
+	val := validator.New(st, validator.Policy{
+		BaseURL:             aigw.BaseURLPolicy{BlockPrivateIPs: false},
+		MaxFallbackAttempts: 5,
+	})
+	rec := NewReconciler(st, val, keys)
+
+	kubeFake := k8sfake.NewSimpleClientset()
+	scheme := runtime.NewScheme()
+	gvrToListKind := map[schema.GroupVersionResource]string{
+		gvrSecretBinding:  "AiSecretBindingList",
+		gvrCluster:        "AiClusterList",
+		gvrProviderPool:   "AiProviderPoolList",
+		gvrFallbackPolicy: "AiFallbackPolicyList",
+		gvrRateLimit:      "AiRateLimitPolicyList",
+		gvrQuotaPolicy:    "AiQuotaPolicyList",
+		gvrRoute:          "AiRouteList",
+		gvrNodeGrant:      "AiNodeGrantList",
+	}
+	dynFake := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, gvrToListKind)
+
+	ctrl := NewInformerController(kubeFake, dynFake, "ai-sys", "app.kubernetes.io/component=gateway", rec)
+	go ctrl.Run(ctx, 30*time.Second)
+
+	// Create K8s Secret, EndpointSlice, and Gateway Pod.
+	_, err := kubeFake.CoreV1().Secrets("ai-sys").Create(ctx, &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "openai-k8s-sec", Namespace: "ai-sys"},
+		Data:       map[string][]byte{"api_key": []byte("sk-informer-test")},
+	}, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := int32(8000)
+	readyTrue := true
+	_, err = kubeFake.DiscoveryV1().EndpointSlices("ai-sys").Create(ctx, &discoveryv1.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "vllm-svc-abc",
+			Namespace: "ai-sys",
+			Labels:    map[string]string{"kubernetes.io/service-name": "vllm-svc"},
+		},
+		Endpoints: []discoveryv1.Endpoint{{
+			Addresses:  []string{"10.1.0.5"},
+			Conditions: discoveryv1.EndpointConditions{Ready: &readyTrue},
+		}},
+		Ports: []discoveryv1.EndpointPort{{Port: &port}},
+	}, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = kubeFake.CoreV1().Pods("ai-sys").Create(ctx, &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "gw-pod-1",
+			Namespace: "ai-sys",
+			Labels:    map[string]string{"app.kubernetes.io/component": "gateway"},
+		},
+		Status: corev1.PodStatus{
+			Phase:      corev1.PodRunning,
+			PodIP:      "10.2.0.9",
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+		},
+	}, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	createCR := func(gvr schema.GroupVersionResource, kind, name string, spec map[string]any) {
+		t.Helper()
+		obj := &unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": CRDGroup + "/" + CRDVersion,
+				"kind":       kind,
+				"metadata": map[string]any{
+					"name":       name,
+					"namespace":  "ai-sys",
+					"generation": int64(1),
+				},
+				"spec": spec,
+			},
+		}
+		if _, err := dynFake.Resource(gvr).Namespace("ai-sys").Create(ctx, obj, metav1.CreateOptions{}); err != nil {
+			t.Fatalf("create %s %s: %v", kind, name, err)
+		}
+	}
+
+	createCR(gvrSecretBinding, "AiSecretBinding", "openai-bind", map[string]any{
+		"secretName":   "sds/openai-key",
+		"kind":         "GENERIC",
+		"purpose":      "PROVIDER_CREDENTIAL",
+		"k8sSecretRef": "openai-k8s-sec",
+	})
+	createCR(gvrCluster, "AiCluster", "vllm-cluster", map[string]any{
+		"discoveryType": "EDS",
+		"lbPolicy":      "ROUND_ROBIN",
+		"serviceRef":    map[string]any{"name": "vllm-svc", "port": int64(8000)},
+	})
+	createCR(gvrProviderPool, "AiProviderPool", "pool-main", map[string]any{
+		"selection": "TARGET_SELECTION_WEIGHTED_ROUND_ROBIN",
+		"targets": []any{map[string]any{
+			"name":              "t1",
+			"cluster":           "vllm-cluster",
+			"credential_secret": "sds/openai-key",
+			"weight":            int64(100),
+			"enabled":           true,
+		}},
+	})
+	createCR(gvrFallbackPolicy, "AiFallbackPolicy", "fb-main", map[string]any{
+		"triggers":    []any{"TRIGGER_SERVER_ERROR"},
+		"targetRefs":  []any{"pool/pool-main/target/t1"},
+		"maxAttempts": int64(2),
+	})
+	createCR(gvrRateLimit, "AiRateLimitPolicy", "rl-main", map[string]any{
+		"scope":       "SCOPE_KEY",
+		"qpm":         int64(100),
+		"failureMode": "FAIL_OPEN",
+		"estimation":  "ESTIMATION_CHARS_DIV_4",
+		"backend":     "BACKEND_LOCAL",
+	})
+	createCR(gvrQuotaPolicy, "AiQuotaPolicy", "quota-main", map[string]any{
+		"period":         "PERIOD_DAILY",
+		"timezone":       "UTC",
+		"unit":           "UNIT_TOKENS",
+		"hardLimit":      int64(100000),
+		"maxReservation": int64(1000),
+		"failureMode":    "FAIL_CLOSED",
+	})
+	createCR(gvrRoute, "AiRoute", "ai_routes", map[string]any{
+		"virtualHosts": []any{map[string]any{
+			"name":    "default",
+			"domains": []any{"*"},
+			"routes": []any{map[string]any{
+				"name":  "chat",
+				"match": map[string]any{"prefix": "/v1/chat/completions"},
+				"ai": map[string]any{
+					"provider_pool":     "pool/pool-main",
+					"fallback_policy":   "fallback/fb-main",
+					"rate_limit_policy": "ratelimit/rl-main",
+					"quota_policy":      "quota/quota-main",
+					"allow_streaming":   true,
+				},
+			}},
+		}},
+	})
+	createCR(gvrNodeGrant, "AiNodeGrant", "gw-grant", map[string]any{
+		"peerIdentity":   "spiffe://cluster.local/ns/ai-sys/sa/aigw-gateway",
+		"allowedNodeIds": []any{"gw-pod-1"},
+	})
+
+	// Wait for event-driven watch to sync all 8 CRs + GatewayPod.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		_, errSec := st.GetSecret(ctx, "sds/openai-key")
+		_, errCl := st.GetCluster(ctx, "vllm-cluster")
+		_, errPool := st.GetProviderPool(ctx, "pool/pool-main")
+		_, errFB := st.GetFallbackPolicy(ctx, "fallback/fb-main")
+		_, errRL := st.GetRateLimitPolicy(ctx, "ratelimit/rl-main")
+		_, errQ := st.GetQuotaPolicy(ctx, "quota/quota-main")
+		_, errRt := st.GetRouteConfig(ctx, "ai_routes")
+		_, errNG := st.GetNodeGrant(ctx, "gw-grant")
+		pods := ctrl.GatewayPods().List()
+		if errSec == nil && errCl == nil && errPool == nil && errFB == nil && errRL == nil && errQ == nil && errRt == nil && errNG == nil && len(pods) == 1 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	if _, err := st.GetRouteConfig(ctx, "ai_routes"); err != nil {
+		u, _ := dynFake.Resource(gvrRoute).Namespace("ai-sys").Get(ctx, "ai_routes", metav1.GetOptions{})
+		t.Fatalf("expected AiRoute synced via informer watch: %v (status=%v)", err, u.Object["status"])
+	}
+	if _, err := st.GetNodeGrant(ctx, "gw-grant"); err != nil {
+		t.Fatalf("expected AiNodeGrant synced via informer watch: %v", err)
+	}
+	if pods := ctrl.GatewayPods().List(); len(pods) != 1 || pods[0].PodIP != "10.2.0.9" {
+		t.Fatalf("unexpected gateway pods from informer: %+v", pods)
+	}
+
+	// Verify DeleteFunc removes deleted CR from store.
+	if err := dynFake.Resource(gvrRoute).Namespace("ai-sys").Delete(ctx, "ai_routes", metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	delDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(delDeadline) {
+		if _, err := st.GetRouteConfig(ctx, "ai_routes"); err == store.ErrNotFound {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("expected AiRoute deletion to propagate to store via informer DeleteFunc")
 }

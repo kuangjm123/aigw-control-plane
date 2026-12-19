@@ -61,7 +61,7 @@ services:
     volumes:
       - ../configs/control-plane.yaml:/etc/aigw/control-plane.yaml:ro
       - ca_data:/var/lib/aigw/ca
-    ports: ["18010:18010", "18013:18013", "18080:18080"]
+    ports: ["18010:18010", "18011:18011", "18012:18012", "18013:18013", "18080:18080"]
     healthcheck:
       test: ["CMD", "/usr/local/bin/aigw-control-plane", "-healthcheck", "http://127.0.0.1:18080/readyz"]
       interval: 5s

@@ -33,10 +33,9 @@ type Manifest struct {
 type DiffAction string
 
 const (
-	ActionAdd       DiffAction = "ADD"
-	ActionModify    DiffAction = "MODIFY"
-	ActionDelete    DiffAction = "DELETE"
-	ActionUnchanged DiffAction = "UNCHANGED"
+	ActionAdd    DiffAction = "ADD"
+	ActionModify DiffAction = "MODIFY"
+	ActionDelete DiffAction = "DELETE"
 )
 
 // PlanItem represents one resource diff in a GitOps dry-run plan.
@@ -279,6 +278,34 @@ func (e *Engine) Plan(ctx context.Context, raw []byte, prune bool, sourceRef str
 				}
 			}
 		}
+		for _, rl := range cur.RateLimitPolicies {
+			if matchPrune(rl.Source, rl.SourceRef, sourceRef) {
+				if _, ok := seen["AiRateLimitPolicy:"+rl.Name]; !ok {
+					res.Items = append(res.Items, PlanItem{Kind: "AiRateLimitPolicy", Name: rl.Name, Action: ActionDelete})
+				}
+			}
+		}
+		for _, qp := range cur.QuotaPolicies {
+			if matchPrune(qp.Source, qp.SourceRef, sourceRef) {
+				if _, ok := seen["AiQuotaPolicy:"+qp.Name]; !ok {
+					res.Items = append(res.Items, PlanItem{Kind: "AiQuotaPolicy", Name: qp.Name, Action: ActionDelete})
+				}
+			}
+		}
+		for _, g := range cur.NodeGrants {
+			if matchPrune(g.Source, g.SourceRef, sourceRef) {
+				if _, ok := seen["AiNodeGrant:"+g.GrantID]; !ok {
+					res.Items = append(res.Items, PlanItem{Kind: "AiNodeGrant", Name: g.GrantID, Action: ActionDelete})
+				}
+			}
+		}
+		for _, t := range cur.Teams {
+			if matchPrune(t.Source, t.SourceRef, sourceRef) {
+				if _, ok := seen["AiTeam:"+t.TeamID]; !ok {
+					res.Items = append(res.Items, PlanItem{Kind: "AiTeam", Name: t.TeamID, Action: ActionDelete})
+				}
+			}
+		}
 	}
 	return res, nil
 }
@@ -358,6 +385,14 @@ func (e *Engine) Apply(ctx context.Context, raw []byte, prune bool, sourceRef, a
 				_ = e.store.DeleteProviderPool(ctx, item.Name, actor)
 			case "AiCluster":
 				_ = e.store.DeleteCluster(ctx, item.Name, actor)
+			case "AiRateLimitPolicy":
+				_ = e.store.DeleteRateLimitPolicy(ctx, item.Name, actor)
+			case "AiQuotaPolicy":
+				_ = e.store.DeleteQuotaPolicy(ctx, item.Name, actor)
+			case "AiNodeGrant":
+				_ = e.store.DeleteNodeGrant(ctx, item.Name, actor)
+			case "AiTeam":
+				_ = e.store.DeleteTeam(ctx, item.Name, actor)
 			}
 		}
 	}

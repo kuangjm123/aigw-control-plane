@@ -17,7 +17,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math/big"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -35,12 +37,13 @@ const (
 
 // K8sSyncConfig configures CA persistence and root-cert ConfigMap distribution in K8s mode.
 type K8sSyncConfig struct {
-	APIServerURL string
-	BearerToken  string
-	Namespace    string
-	HTTPClient   *http.Client
-	SecretName   string // default: aigw-ca-secret
-	ConfigMap    string // default: aigw-ca-root-cert
+	APIServerURL    string
+	BearerToken     string
+	BearerTokenFile string // preferred in K8s: dynamically re-read so projected SA token rotation never expires
+	Namespace       string
+	HTTPClient      *http.Client
+	SecretName      string // default: aigw-ca-secret
+	ConfigMap       string // default: aigw-ca-root-cert
 }
 
 // Options configures CA initialization.
@@ -94,9 +97,22 @@ func NewOrLoad(ctx context.Context, opts Options) (*CA, error) {
 			if err != nil {
 				return nil, err
 			}
-			_ = saveToK8sSecret(ctx, opts.K8s, certPEM, keyPEM)
+			if statusCode, saveErr := saveToK8sSecret(ctx, opts.K8s, certPEM, keyPEM); saveErr != nil {
+				if statusCode == http.StatusConflict {
+					// Another replica created the Root CA secret first; load the winner to prevent split-brain.
+					if wCert, wKey, lErr := loadFromK8sSecret(ctx, opts.K8s); lErr == nil {
+						certPEM, keyPEM = wCert, wKey
+					} else {
+						return nil, fmt.Errorf("ca: secret conflict reload failed: %w", lErr)
+					}
+				} else {
+					log.Printf("ca: warning: failed to persist root CA to k8s secret: %v", saveErr)
+				}
+			}
 		}
-		_ = syncRootConfigMap(ctx, opts.K8s, certPEM)
+		if cmErr := syncRootConfigMap(ctx, opts.K8s, certPEM); cmErr != nil {
+			log.Printf("ca: warning: failed to sync root CA configmap: %v", cmErr)
+		}
 	} else if opts.DataDir != "" {
 		certPath := filepath.Join(opts.DataDir, "ca-cert.pem")
 		keyPath := filepath.Join(opts.DataDir, "ca-key.pem")
@@ -214,13 +230,12 @@ func (c *CA) SignCSR(csrPEM string, expectedSPIFFE string, requestedTTL time.Dur
 	now := time.Now().UTC()
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
-		Subject:      csr.Subject,
+		Subject:      pkix.Name{},
 		NotBefore:    now.Add(-2 * time.Minute),
 		NotAfter:     now.Add(ttl),
 		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
 		URIs:         csr.URIs,
-		DNSNames:     csr.DNSNames,
 	}
 
 	c.mu.RLock()
@@ -251,6 +266,13 @@ func (c *CA) IssueServerCert(dnsNames []string, ttl time.Duration) (*tls.Certifi
 		return nil, err
 	}
 	now := time.Now().UTC()
+	var ips []net.IP
+	for _, dn := range dnsNames {
+		if strings.EqualFold(dn, "localhost") {
+			ips = append(ips, net.IPv4(127, 0, 0, 1), net.IPv6loopback)
+			break
+		}
+	}
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
 		Subject:      pkix.Name{CommonName: "aigw-control-plane"},
@@ -259,6 +281,7 @@ func (c *CA) IssueServerCert(dnsNames []string, ttl time.Duration) (*tls.Certifi
 		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
 		DNSNames:     dnsNames,
+		IPAddresses:  ips,
 	}
 
 	c.mu.RLock()
@@ -339,8 +362,16 @@ func k8sDoJSON(ctx context.Context, cfg *K8sSyncConfig, method, path string, bod
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if cfg.BearerToken != "" {
-		req.Header.Set("Authorization", "Bearer "+cfg.BearerToken)
+	tok := cfg.BearerToken
+	if cfg.BearerTokenFile != "" {
+		if raw, rErr := os.ReadFile(cfg.BearerTokenFile); rErr == nil {
+			if trimmed := strings.TrimSpace(string(raw)); trimmed != "" {
+				tok = trimmed
+			}
+		}
+	}
+	if tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 	client := cfg.HTTPClient
 	if client == nil {
@@ -388,7 +419,7 @@ func loadFromK8sSecret(ctx context.Context, cfg *K8sSyncConfig) ([]byte, []byte,
 	return certPEM, keyPEM, nil
 }
 
-func saveToK8sSecret(ctx context.Context, cfg *K8sSyncConfig, certPEM, keyPEM []byte) error {
+func saveToK8sSecret(ctx context.Context, cfg *K8sSyncConfig, certPEM, keyPEM []byte) (int, error) {
 	name := cfg.SecretName
 	if name == "" {
 		name = "aigw-ca-secret"
@@ -407,8 +438,7 @@ func saveToK8sSecret(ctx context.Context, cfg *K8sSyncConfig, certPEM, keyPEM []
 			"ca-key.pem":  base64.StdEncoding.EncodeToString(keyPEM),
 		},
 	}
-	_, err := k8sDoJSON(ctx, cfg, http.MethodPost, fmt.Sprintf("/api/v1/namespaces/%s/secrets", ns), payload, nil)
-	return err
+	return k8sDoJSON(ctx, cfg, http.MethodPost, fmt.Sprintf("/api/v1/namespaces/%s/secrets", ns), payload, nil)
 }
 
 func syncRootConfigMap(ctx context.Context, cfg *K8sSyncConfig, certPEM []byte) error {

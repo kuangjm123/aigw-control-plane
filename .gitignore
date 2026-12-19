@@ -1,22 +1,29 @@
-# Binaries
+# Binaries & build artifacts
 /bin/
 *.exe
 *.out
 *.err
 *.test
 *.prof
+coverage.*
 
-# Logs
+# Logs & runtime data
 /logs/
+*.log
+*.db
+*.sqlite
 
-# IDE
+# IDE & OS
 .idea/
 .vscode/
+.DS_Store
+Thumbs.db
 
-# Web toolchain (in case one is added later)
+# Web toolchain
 node_modules/
 dist/
 
 # Local overrides / secrets
 *.local.yaml
 .env
+.env.*

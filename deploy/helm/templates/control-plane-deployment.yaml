@@ -42,9 +42,33 @@ spec:
                   name: {{ .Values.controlPlane.postgres.dsnSecretName }}
                   key: {{ .Values.controlPlane.postgres.dsnSecretKey }}
 {{- end }}
+{{- if .Values.controlPlane.auth.existingSecretName }}
+            - name: AIGW_MASTER_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.controlPlane.auth.existingSecretName }}
+                  key: {{ .Values.controlPlane.auth.masterKeySecretKey }}
+                  optional: true
+            - name: AIGW_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.controlPlane.auth.existingSecretName }}
+                  key: {{ .Values.controlPlane.auth.adminTokenSecretKey }}
+                  optional: true
+            - name: AIGW_JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.controlPlane.auth.existingSecretName }}
+                  key: {{ .Values.controlPlane.auth.jwtSecretKey }}
+                  optional: true
+{{- end }}
           ports:
             - name: grpc-ads
               containerPort: {{ .Values.controlPlane.service.adsPort }}
+            - name: grpc-usage
+              containerPort: {{ .Values.controlPlane.service.usagePort }}
+            - name: grpc-billing
+              containerPort: {{ .Values.controlPlane.service.billingPort }}
             - name: grpc-ca
               containerPort: {{ .Values.controlPlane.service.caPort }}
             - name: http-api

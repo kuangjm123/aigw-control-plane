@@ -6,10 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 
 	"google.golang.org/grpc/metadata"
 )
+
+var validNodeIDRe = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
 
 // Authenticator validates a caller's token and returns its canonical SPIFFE ID.
 type Authenticator interface {
@@ -86,7 +89,11 @@ func (a *JoinTokenAuthenticator) Authenticate(ctx context.Context, token string)
 	sa := "govoy-gateway"
 	if md, ok := metadata.FromIncomingContext(ctx); ok {
 		if vals := md.Get("x-aigw-node-id"); len(vals) > 0 && strings.TrimSpace(vals[0]) != "" {
-			sa = strings.TrimSpace(vals[0])
+			cand := strings.TrimSpace(vals[0])
+			if !validNodeIDRe.MatchString(cand) {
+				return "", errors.New("invalid x-aigw-node-id format")
+			}
+			sa = cand
 		}
 	}
 	ns := a.Namespace

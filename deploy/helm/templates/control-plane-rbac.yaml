@@ -16,11 +16,14 @@ rules:
   - apiGroups: [""]
     resources: ["secrets", "configmaps"]
     verbs: ["get", "list", "watch", "create", "update", "patch"]
-  - apiGroups: ["authentication.k8s.io"]
-    resources: ["tokenreviews"]
-    verbs: ["create"]
   - apiGroups: ["discovery.k8s.io"]
     resources: ["endpointslices"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["gateways", "httproutes"]
     verbs: ["get", "list", "watch"]
   - apiGroups: ["aigw.govoy.io"]
     resources: ["*"]
@@ -35,6 +38,29 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: {{ include "aigw.controlPlaneServiceName" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "aigw.controlPlaneServiceName" . }}
+    namespace: {{ .Release.Namespace }}
+---
+# TokenReview is a cluster-scoped Kubernetes API resource and must be granted via ClusterRole.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "aigw.controlPlaneServiceName" . }}-tokenreview
+rules:
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "aigw.controlPlaneServiceName" . }}-tokenreview
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "aigw.controlPlaneServiceName" . }}-tokenreview
 subjects:
   - kind: ServiceAccount
     name: {{ include "aigw.controlPlaneServiceName" . }}

@@ -2,10 +2,14 @@ instance_id: cp-node-01
 components:
   - api
   - ads
+  - ingest
 
 server:
   ads_address: 0.0.0.0:18010
   http_address: 0.0.0.0:18080
+  usage_address: 0.0.0.0:18011
+  billing_address: 0.0.0.0:18012
+  sweep_interval: 10s
   compile_debounce: 150ms
   reconcile_poll_interval: 15s
 
@@ -26,6 +30,14 @@ crypto:
   #   v1:
   #     env: AIGW_MASTER_KEY
 
+# CA 启用(AIGW_CA_ENABLED=true 或组件含 ca)时,服务端证书必须覆盖数据面回连使用的 DNS 名称,
+# 否则 mTLS 握手因 SAN 不匹配失败(Go TLS 不回退 CN 匹配)
+ca:
+  dns_names:
+    - control-plane        # compose 网络服务名(govoy-agent 回连验证用)
+    - aigw-control-plane   # compose/helm 网络别名
+    - localhost
+
 auth:
   admin_token_env: AIGW_ADMIN_TOKEN
   allow_insecure_dev: true # 生产环境设为 false 并设置 AIGW_ADMIN_TOKEN
@@ -35,6 +47,8 @@ security:
     - api.openai.com
     - "*.openai.azure.com"
     - api.anthropic.com
+    - api.deepseek.com
+    - "*.deepseek.com"
   block_private_ips: true
   max_fallback_attempts: 5
   max_retry_after: 5s

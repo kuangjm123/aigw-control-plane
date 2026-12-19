@@ -54,6 +54,7 @@ data:
           - {{ . | quote }}
 {{- end }}
         block_private_ips: {{ .Values.gateway.security.blockPrivateIPs }}
+        require_auth: {{ .Values.gateway.security.requireAuth }}
         max_json_depth: 32
         max_model_length: 128
         max_fallback_attempts: {{ .Values.gateway.security.maxFallbackAttempts }}

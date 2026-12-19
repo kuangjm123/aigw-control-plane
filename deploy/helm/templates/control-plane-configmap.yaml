@@ -13,6 +13,9 @@ data:
     server:
       ads_address: 0.0.0.0:{{ .Values.controlPlane.service.adsPort }}
       http_address: 0.0.0.0:{{ .Values.controlPlane.service.httpPort }}
+      usage_address: 0.0.0.0:{{ .Values.controlPlane.service.usagePort }}
+      billing_address: 0.0.0.0:{{ .Values.controlPlane.service.billingPort }}
+      sweep_interval: 10s
       compile_debounce: 150ms
       reconcile_poll_interval: 15s
     kubernetes:
@@ -27,6 +30,11 @@ data:
       allowed_service_accounts:
         - "{{ .Release.Namespace }}/default"
         - "{{ .Release.Namespace }}/{{ include "aigw.gatewayServiceName" . }}"
+      dns_names:
+        - {{ include "aigw.controlPlaneServiceName" . }}
+        - "{{ include "aigw.controlPlaneServiceName" . }}.{{ .Release.Namespace }}.svc"
+        - {{ include "aigw.controlPlaneHost" . }}
+        - localhost
     storage:
       postgres:
         dsn_env: AIGW_POSTGRES_DSN
@@ -34,7 +42,9 @@ data:
         require: {{ .Values.controlPlane.postgres.require }}
     auth:
       admin_token_env: AIGW_ADMIN_TOKEN
+      jwt_secret_env: AIGW_JWT_SECRET
       allow_insecure_dev: {{ .Values.controlPlane.auth.allowInsecureDev }}
+      allow_registration: {{ .Values.controlPlane.auth.allowRegistration }}
     security:
       allowed_provider_domains:
 {{- range .Values.gateway.security.allowedProviderDomains }}

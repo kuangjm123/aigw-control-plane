@@ -54,8 +54,10 @@ spec:
               value: {{ include "aigw.controlPlaneCAAddress" . | quote }}
             - name: AIGW_TRUST_DOMAIN
               value: {{ .Values.controlPlane.ca.trustDomain | quote }}
+{{- if .Values.controlPlane.ca.enabled }}
             - name: AIGW_ROOT_CA_FILE
               value: "/var/run/secrets/aigw/ca-root-cert/root-cert.pem"
+{{- end }}
             - name: AIGW_TOKEN_FILE
               value: "/var/run/secrets/aigw/token/token"
             - name: AIGW_USAGE_GRPC_ADDRESS
@@ -96,9 +98,11 @@ spec:
             - name: aigw-token
               mountPath: /var/run/secrets/aigw/token
               readOnly: true
+{{- if .Values.controlPlane.ca.enabled }}
             - name: aigw-ca-root
               mountPath: /var/run/secrets/aigw/ca-root-cert
               readOnly: true
+{{- end }}
       volumes:
         - name: bootstrap
           configMap:
@@ -110,6 +114,8 @@ spec:
                   path: token
                   expirationSeconds: 3600
                   audience: aigw-ca
+{{- if .Values.controlPlane.ca.enabled }}
         - name: aigw-ca-root
           configMap:
             name: aigw-ca-root-cert
+{{- end }}

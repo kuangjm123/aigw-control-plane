@@ -4,6 +4,7 @@ package memory
 
 import (
 	"context"
+	"crypto/subtle"
 	"fmt"
 	"sort"
 	"sync"
@@ -15,20 +16,20 @@ import (
 
 // Store is an in-memory ConfigStore with defensive copying and revision tracking.
 type Store struct {
-	mu            sync.RWMutex
-	revision      int64
-	revisions     []domain.ConfigRevision
-	teams         map[string]domain.Team
-	members       map[string]domain.TeamMember // key: team_id + "/" + member_id
-	virtualKeys   map[string]domain.VirtualKey
-	secrets       map[string]domain.SecretMeta
-	secretVers    map[string]map[int]domain.SecretVersion
-	clusters      map[string]domain.Cluster
-	pools         map[string]domain.ProviderPool
-	fallbacks     map[string]domain.FallbackPolicy
-	rateLimits    map[string]domain.RateLimitPolicy
-	quotas        map[string]domain.QuotaPolicy
-	routes        map[string]domain.RouteConfig
+	mu          sync.RWMutex
+	revision    int64
+	revisions   []domain.ConfigRevision
+	teams       map[string]domain.Team
+	members     map[string]domain.TeamMember // key: team_id + "/" + member_id
+	virtualKeys map[string]domain.VirtualKey
+	secrets     map[string]domain.SecretMeta
+	secretVers  map[string]map[int]domain.SecretVersion
+	clusters    map[string]domain.Cluster
+	pools       map[string]domain.ProviderPool
+	fallbacks   map[string]domain.FallbackPolicy
+	rateLimits  map[string]domain.RateLimitPolicy
+	quotas      map[string]domain.QuotaPolicy
+	routes      map[string]domain.RouteConfig
 	nodeGrants  map[string]domain.NodeGrant
 	nodeSync    map[string]domain.NodeSyncStatus
 	users       map[string]domain.CPUser
@@ -150,12 +151,43 @@ func (s *Store) snapshotBundleLocked(rev int64) *domain.FullConfigBundle {
 		b.QuotaPolicies = append(b.QuotaPolicies, q)
 	}
 	for _, rt := range s.routes {
-		b.RouteConfigs = append(b.RouteConfigs, rt)
+		b.RouteConfigs = append(b.RouteConfigs, cloneRouteConfig(rt))
 	}
 	for _, g := range s.nodeGrants {
-		b.NodeGrants = append(b.NodeGrants, g)
+		cp := g
+		cp.AllowedNodeIDs = append([]string(nil), g.AllowedNodeIDs...)
+		cp.AllowedTeams = append([]string(nil), g.AllowedTeams...)
+		cp.AllowedClusters = append([]string(nil), g.AllowedClusters...)
+		cp.RouteConfigNames = append([]string(nil), g.RouteConfigNames...)
+		cp.ListenerSecrets = append([]string(nil), g.ListenerSecrets...)
+		b.NodeGrants = append(b.NodeGrants, cp)
 	}
 	return b
+}
+
+func cloneRouteConfig(rc domain.RouteConfig) domain.RouteConfig {
+	cp := rc
+	if len(rc.VirtualHosts) > 0 {
+		cp.VirtualHosts = make([]domain.VirtualHost, len(rc.VirtualHosts))
+		for i, vh := range rc.VirtualHosts {
+			vcp := vh
+			vcp.Domains = append([]string(nil), vh.Domains...)
+			if len(vh.Routes) > 0 {
+				vcp.Routes = make([]domain.Route, len(vh.Routes))
+				for j, rt := range vh.Routes {
+					rcp := rt
+					if rt.AI != nil {
+						aiCopy := *rt.AI
+						aiCopy.ModelRoutes = append([]domain.ModelRoute(nil), rt.AI.ModelRoutes...)
+						rcp.AI = &aiCopy
+					}
+					vcp.Routes[j] = rcp
+				}
+			}
+			cp.VirtualHosts[i] = vcp
+		}
+	}
+	return cp
 }
 
 func (s *Store) LatestRevision(context.Context) (int64, error) {
@@ -181,63 +213,7 @@ func (s *Store) ListRevisions(_ context.Context, limit int) ([]domain.ConfigRevi
 func (s *Store) LoadFullBundle(context.Context) (*domain.FullConfigBundle, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	b := &domain.FullConfigBundle{
-		Revision:       s.revision,
-		SecretVersions: make(map[string]domain.SecretVersion, len(s.secrets)),
-	}
-	for _, t := range s.teams {
-		b.Teams = append(b.Teams, t)
-	}
-	for _, m := range s.members {
-		b.TeamMembers = append(b.TeamMembers, m)
-	}
-	for _, vk := range s.virtualKeys {
-		cp := vk
-		cp.VerifierDigest = append([]byte(nil), vk.VerifierDigest...)
-		cp.AllowedModels = append([]string(nil), vk.AllowedModels...)
-		cp.AllowedRoutes = append([]string(nil), vk.AllowedRoutes...)
-		b.VirtualKeys = append(b.VirtualKeys, cp)
-	}
-	for name, sec := range s.secrets {
-		b.Secrets = append(b.Secrets, sec)
-		if vers, ok := s.secretVers[name]; ok {
-			if active, ok := vers[sec.ActiveVersion]; ok {
-				cp := active
-				cp.Nonce = append([]byte(nil), active.Nonce...)
-				cp.Ciphertext = append([]byte(nil), active.Ciphertext...)
-				b.SecretVersions[name] = cp
-			}
-		}
-	}
-	for _, c := range s.clusters {
-		cp := c
-		cp.Endpoints = append([]domain.Endpoint(nil), c.Endpoints...)
-		b.Clusters = append(b.Clusters, cp)
-	}
-	for _, p := range s.pools {
-		cp := p
-		cp.Targets = append([]domain.ProviderTarget(nil), p.Targets...)
-		b.ProviderPools = append(b.ProviderPools, cp)
-	}
-	for _, f := range s.fallbacks {
-		cp := f
-		cp.Triggers = append([]string(nil), f.Triggers...)
-		cp.TargetRefs = append([]string(nil), f.TargetRefs...)
-		b.FallbackPolicies = append(b.FallbackPolicies, cp)
-	}
-	for _, r := range s.rateLimits {
-		b.RateLimitPolicies = append(b.RateLimitPolicies, r)
-	}
-	for _, q := range s.quotas {
-		b.QuotaPolicies = append(b.QuotaPolicies, q)
-	}
-	for _, rt := range s.routes {
-		b.RouteConfigs = append(b.RouteConfigs, rt)
-	}
-	for _, g := range s.nodeGrants {
-		b.NodeGrants = append(b.NodeGrants, g)
-	}
-	return b, nil
+	return s.snapshotBundleLocked(s.revision), nil
 }
 
 // --- Teams ---
@@ -781,7 +757,7 @@ func (s *Store) ListRouteConfigs(context.Context) ([]domain.RouteConfig, error) 
 	defer s.mu.RUnlock()
 	out := make([]domain.RouteConfig, 0, len(s.routes))
 	for _, r := range s.routes {
-		out = append(out, r)
+		out = append(out, cloneRouteConfig(r))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out, nil
@@ -794,7 +770,8 @@ func (s *Store) GetRouteConfig(_ context.Context, name string) (*domain.RouteCon
 	if !ok {
 		return nil, store.ErrNotFound
 	}
-	return &r, nil
+	cp := cloneRouteConfig(r)
+	return &cp, nil
 }
 
 func (s *Store) UpsertRouteConfig(_ context.Context, r domain.RouteConfig, actor string) (*domain.RouteConfig, error) {
@@ -999,18 +976,9 @@ func (s *Store) GetAPITokenByHash(_ context.Context, hash []byte) (*domain.APITo
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, tok := range s.apiTokens {
-		if len(tok.TokenHash) == len(hash) {
-			match := true
-			for i := range hash {
-				if tok.TokenHash[i] != hash[i] {
-					match = false
-					break
-				}
-			}
-			if match {
-				cp := tok
-				return &cp, nil
-			}
+		if len(tok.TokenHash) == len(hash) && subtle.ConstantTimeCompare(tok.TokenHash, hash) == 1 {
+			cp := tok
+			return &cp, nil
 		}
 	}
 	return nil, store.ErrNotFound

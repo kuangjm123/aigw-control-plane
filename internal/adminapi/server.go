@@ -16,6 +16,9 @@ import (
 	"strings"
 	"time"
 
+	"go-voy/pkg/controlplane/ledger"
+	"go-voy/pkg/stats"
+
 	"aigw-control-plane/internal/auth"
 	"aigw-control-plane/internal/crd"
 	"aigw-control-plane/internal/crypto"
@@ -28,18 +31,22 @@ import (
 
 // Options configures the Admin API HTTP handler.
 type Options struct {
-	Store            store.ConfigStore
-	Validator        *validator.Validator
-	Keys             *crypto.MasterKeyRing
-	XDS              *xds.Server
-	JWT              *auth.JWTManager
-	GitOps           *gitops.Engine
-	UIHandler        http.Handler
-	DB               *sql.DB // optional; checked in /readyz when non-nil
-	AdminToken       string
-	AllowInsecureDev bool
-	K8sMode          bool
-	GatewayPods      *crd.GatewayPodStore // non-nil only in k8s mode
+	Store             store.ConfigStore
+	Ledger            ledger.LedgerStore
+	Stats             *stats.Registry
+	Validator         *validator.Validator
+	Keys              *crypto.MasterKeyRing
+	XDS               *xds.Server
+	JWT               *auth.JWTManager
+	OIDC              auth.OIDCProvider
+	GitOps            *gitops.Engine
+	UIHandler         http.Handler
+	DB                *sql.DB // optional; checked in /readyz when non-nil
+	AdminToken        string
+	AllowInsecureDev  bool
+	AllowRegistration *bool
+	K8sMode           bool
+	GatewayPods       *crd.GatewayPodStore // non-nil only in k8s mode
 }
 
 // Server serves REST management endpoints and operational probes.
@@ -88,6 +95,16 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/secrets", s.auth(s.handlePutSecret))
 	s.mux.HandleFunc("DELETE /api/v1/secrets/{name...}", s.auth(s.handleDeleteSecret))
 
+	s.mux.HandleFunc("GET /api/v1/teams/{team_id}/secrets", s.auth(s.handleListTeamSecrets))
+	s.mux.HandleFunc("POST /api/v1/teams/{team_id}/secrets", s.auth(s.handlePutTeamSecret))
+	s.mux.HandleFunc("DELETE /api/v1/teams/{team_id}/secrets/{name...}", s.auth(s.handleDeleteTeamSecret))
+
+	s.mux.HandleFunc("GET /api/v1/providers", s.auth(s.handleListProviders))
+	s.mux.HandleFunc("POST /api/v1/providers", s.auth(s.handleUpsertPlatformProvider))
+	s.mux.HandleFunc("DELETE /api/v1/providers/{id}", s.auth(s.handleDeletePlatformProvider))
+	s.mux.HandleFunc("POST /api/v1/teams/{team_id}/providers", s.auth(s.handleUpsertTeamProvider))
+	s.mux.HandleFunc("DELETE /api/v1/teams/{team_id}/providers/{id}", s.auth(s.handleDeleteTeamProvider))
+
 	s.mux.HandleFunc("GET /api/v1/clusters", s.auth(s.handleListClusters))
 	s.mux.HandleFunc("PUT /api/v1/clusters/{name}", s.auth(s.handlePutCluster))
 	s.mux.HandleFunc("DELETE /api/v1/clusters/{name}", s.auth(s.handleDeleteCluster))
@@ -121,9 +138,13 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/revisions", s.auth(s.handleListRevisions))
 	s.mux.HandleFunc("POST /api/v1/revisions/{rev}/rollback", s.auth(s.handleRollbackRevision))
 
-	// AuthN, Users, Tokens & Audit (C3)
+	// AuthN, Users, Tokens, OIDC/SSO & Audit (C3 + M9.4)
 	s.mux.HandleFunc("POST /api/v1/auth/register", s.handleRegister)
 	s.mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
+	s.mux.HandleFunc("POST /api/v1/auth/refresh", s.handleRefreshToken)
+	s.mux.HandleFunc("GET /api/v1/auth/oidc/login", s.handleOIDCLogin)
+	s.mux.HandleFunc("GET /api/v1/auth/oidc/callback", s.handleOIDCCallback)
+	s.mux.HandleFunc("POST /api/v1/admin/rotate-master-key", s.auth(s.handleRotateMasterKey))
 	s.mux.HandleFunc("GET /api/v1/auth/me", s.auth(s.handleMe))
 	s.mux.HandleFunc("GET /api/v1/auth/tokens", s.auth(s.handleListTokens))
 	s.mux.HandleFunc("POST /api/v1/auth/tokens", s.auth(s.handleCreateToken))
@@ -131,6 +152,13 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/users", s.auth(s.handleListUsers))
 	s.mux.HandleFunc("POST /api/v1/users", s.auth(s.handleCreateUser))
 	s.mux.HandleFunc("GET /api/v1/audit-logs", s.auth(s.handleListAuditLogs))
+
+	// Telemetry, Billing & Pricing (M8)
+	s.mux.HandleFunc("GET /api/v1/usage/logs", s.auth(s.handleListUsageLogs))
+	s.mux.HandleFunc("GET /api/v1/usage/summary", s.auth(s.handleUsageSummary))
+	s.mux.HandleFunc("GET /api/v1/billing/ledger", s.auth(s.handleListLedgerEntries))
+	s.mux.HandleFunc("GET /api/v1/pricing", s.auth(s.handleListPricing))
+	s.mux.HandleFunc("PUT /api/v1/pricing", s.auth(s.handleUpsertPricing))
 
 	// GitOps (C4)
 	s.mux.HandleFunc("POST /api/v1/gitops/plan", s.auth(s.handleGitOpsPlan))
@@ -192,6 +220,10 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 			}
 			roles, _ := s.opts.Store.ListUserTeamRoles(r.Context(), u.UserID)
 			p := &auth.Principal{UserID: u.UserID, Username: u.Username, ActorType: "API_TOKEN", IsPlatformAdmin: u.IsPlatformAdmin, TeamRoles: roles, Scopes: apiTok.Scopes}
+			if !apiTokenScopeAllows(p.Scopes, r.Method) {
+				writeErr(w, http.StatusForbidden, "forbidden", "API token scope does not allow this operation")
+				return
+			}
 			next(w, r.WithContext(context.WithValue(r.Context(), ctxKeyPrincipal{}, p)))
 			return
 		}
@@ -269,15 +301,17 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-	if s.opts.XDS == nil {
-		return
+	if s.opts.XDS != nil {
+		m := s.opts.XDS.Metrics()
+		_, _ = fmt.Fprintf(w, "# TYPE cp_xds_connected_nodes gauge\ncp_xds_connected_nodes %d\n", m.ConnectedNodes.Load())
+		_, _ = fmt.Fprintf(w, "# TYPE cp_xds_push_total counter\ncp_xds_push_total %d\n", m.PushTotal.Load())
+		_, _ = fmt.Fprintf(w, "# TYPE cp_xds_ack_total counter\ncp_xds_ack_total %d\n", m.ACKTotal.Load())
+		_, _ = fmt.Fprintf(w, "# TYPE cp_xds_nack_total counter\ncp_xds_nack_total %d\n", m.NACKTotal.Load())
+		_, _ = fmt.Fprintf(w, "# TYPE cp_compiler_total counter\ncp_compiler_total %d\n", m.CompileCount.Load())
 	}
-	m := s.opts.XDS.Metrics()
-	_, _ = fmt.Fprintf(w, "# TYPE cp_xds_connected_nodes gauge\ncp_xds_connected_nodes %d\n", m.ConnectedNodes.Load())
-	_, _ = fmt.Fprintf(w, "# TYPE cp_xds_push_total counter\ncp_xds_push_total %d\n", m.PushTotal.Load())
-	_, _ = fmt.Fprintf(w, "# TYPE cp_xds_ack_total counter\ncp_xds_ack_total %d\n", m.ACKTotal.Load())
-	_, _ = fmt.Fprintf(w, "# TYPE cp_xds_nack_total counter\ncp_xds_nack_total %d\n", m.NACKTotal.Load())
-	_, _ = fmt.Fprintf(w, "# TYPE cp_compiler_total counter\ncp_compiler_total %d\n", m.CompileCount.Load())
+	if s.opts.Stats != nil {
+		s.opts.Stats.WritePrometheus(w)
+	}
 }
 
 // --- Teams & Members ---
@@ -376,9 +410,19 @@ func (s *Server) handlePutMember(w http.ResponseWriter, r *http.Request) {
 	}
 	m.TeamID = teamID
 	m.MemberID = r.PathValue("member_id")
-	if !p.IsPlatformAdmin && p.TeamRoles[teamID] == "ROLE_ADMIN" && m.Role == "ROLE_OWNER" {
-		writeErr(w, http.StatusForbidden, "forbidden", "team admin cannot grant ROLE_OWNER")
-		return
+	if !p.IsPlatformAdmin && p.TeamRoles[teamID] == "ROLE_ADMIN" {
+		if m.Role == "ROLE_OWNER" {
+			writeErr(w, http.StatusForbidden, "forbidden", "team admin cannot grant ROLE_OWNER")
+			return
+		}
+		if mems, err := s.opts.Store.ListTeamMembers(r.Context(), teamID); err == nil {
+			for _, existing := range mems {
+				if existing.MemberID == m.MemberID && existing.Role == "ROLE_OWNER" {
+					writeErr(w, http.StatusForbidden, "forbidden", "team admin cannot modify ROLE_OWNER")
+					return
+				}
+			}
+		}
 	}
 	if m.Status == "" {
 		m.Status = "STATUS_ACTIVE"
@@ -398,10 +442,21 @@ func (s *Server) handlePutMember(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteMember(w http.ResponseWriter, r *http.Request) {
 	teamID := r.PathValue("team_id")
-	if _, ok := requireTeamAccess(w, r, teamID, "ROLE_OWNER", "ROLE_ADMIN"); !ok {
+	p, ok := requireTeamAccess(w, r, teamID, "ROLE_OWNER", "ROLE_ADMIN")
+	if !ok {
 		return
 	}
 	memberID := r.PathValue("member_id")
+	if !p.IsPlatformAdmin && p.TeamRoles[teamID] == "ROLE_ADMIN" {
+		if mems, err := s.opts.Store.ListTeamMembers(r.Context(), teamID); err == nil {
+			for _, existing := range mems {
+				if existing.MemberID == memberID && existing.Role == "ROLE_OWNER" {
+					writeErr(w, http.StatusForbidden, "forbidden", "team admin cannot delete ROLE_OWNER")
+					return
+				}
+			}
+		}
+	}
 	if err := s.opts.Store.DeleteTeamMember(r.Context(), teamID, memberID, actorName(r)); err != nil {
 		writeStoreErr(w, err)
 		return
@@ -476,6 +531,20 @@ func (s *Server) handleCreateVirtualKey(w http.ResponseWriter, r *http.Request) 
 	if !p.IsPlatformAdmin && p.TeamRoles[teamID] == "ROLE_MEMBER" && !s.isSelfMember(r.Context(), p, teamID, req.MemberID) {
 		writeErr(w, http.StatusForbidden, "forbidden", "ROLE_MEMBER can only create virtual keys for themselves")
 		return
+	}
+	if strings.TrimSpace(req.VerifierSecretName) == "" {
+		defName, err := s.ensureDefaultVKHMACSecret(r.Context(), actorName(r))
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "hmac_init_failed", err.Error())
+			return
+		}
+		req.VerifierSecretName = defName
+	}
+	if len(req.AllowedModels) == 0 {
+		req.AllowedModels = []string{"*"}
+	}
+	if len(req.AllowedRoutes) == 0 {
+		req.AllowedRoutes = []string{"*"}
 	}
 	hmacKey, err := s.decryptGenericSecret(r.Context(), req.VerifierSecretName)
 	if err != nil {
@@ -683,6 +752,93 @@ func (s *Server) handlePutSecret(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
+	s.saveSecret(w, r, req)
+}
+
+func (s *Server) handleListTeamSecrets(w http.ResponseWriter, r *http.Request) {
+	teamID := r.PathValue("team_id")
+	if _, ok := requireTeamAccess(w, r, teamID, "ROLE_OWNER", "ROLE_ADMIN"); !ok {
+		return
+	}
+	items, err := s.opts.Store.ListSecrets(r.Context())
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	filtered := make([]domain.SecretMeta, 0)
+	for _, item := range items {
+		if item.OwnerTeamID == teamID {
+			filtered = append(filtered, item)
+		}
+	}
+	writeJSON(w, http.StatusOK, filtered)
+}
+
+func (s *Server) handlePutTeamSecret(w http.ResponseWriter, r *http.Request) {
+	teamID := r.PathValue("team_id")
+	if _, ok := requireTeamAccess(w, r, teamID, "ROLE_OWNER", "ROLE_ADMIN"); !ok {
+		return
+	}
+	var req putSecretRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	req.Name = strings.TrimSpace(req.Name)
+	if req.Name == "" {
+		writeErr(w, http.StatusUnprocessableEntity, "validation_error", "secret name is required")
+		return
+	}
+	if req.Kind != "" && req.Kind != domain.SecretKindGeneric {
+		writeErr(w, http.StatusForbidden, "forbidden", "team admins can only manage GENERIC provider credential secrets")
+		return
+	}
+	req.Kind = domain.SecretKindGeneric
+	if req.Purpose != "" && req.Purpose != domain.PurposeProviderCredential {
+		writeErr(w, http.StatusForbidden, "forbidden", "team admins can only set purpose PROVIDER_CREDENTIAL")
+		return
+	}
+	req.Purpose = domain.PurposeProviderCredential
+	req.OwnerTeamID = teamID
+
+	// Prevent team admin from overwriting a platform secret or another team's secret.
+	if existing, err := s.opts.Store.GetSecret(r.Context(), req.Name); err == nil {
+		if existing.OwnerTeamID != teamID {
+			writeErr(w, http.StatusForbidden, "forbidden", "secret is owned by platform or another team")
+			return
+		}
+	}
+	s.saveSecret(w, r, req)
+}
+
+func (s *Server) handleDeleteTeamSecret(w http.ResponseWriter, r *http.Request) {
+	teamID := r.PathValue("team_id")
+	if _, ok := requireTeamAccess(w, r, teamID, "ROLE_OWNER", "ROLE_ADMIN"); !ok {
+		return
+	}
+	name := r.PathValue("name")
+	existing, err := s.opts.Store.GetSecret(r.Context(), name)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	if existing.OwnerTeamID != teamID {
+		writeErr(w, http.StatusForbidden, "forbidden", "cannot delete secret owned by platform or another team")
+		return
+	}
+	if err := s.opts.Validator.CheckDeleteSecret(r.Context(), name); err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	if err := s.opts.Store.DeleteSecret(r.Context(), name, actorName(r)); err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	s.recordAudit(r, teamID, "secret.delete", "secret", name, "SUCCESS")
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) saveSecret(w http.ResponseWriter, r *http.Request, req putSecretRequest) {
 	if strings.TrimSpace(req.Name) == "" {
 		writeErr(w, http.StatusUnprocessableEntity, "validation_error", "secret name is required")
 		return
@@ -784,6 +940,9 @@ func (s *Server) handleDeleteSecret(w http.ResponseWriter, r *http.Request) {
 // --- Clusters ---
 
 func (s *Server) handleListClusters(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requirePlatformAdmin(w, r); !ok {
+		return
+	}
 	items, err := s.opts.Store.ListClusters(r.Context())
 	if err != nil {
 		writeStoreErr(w, err)
@@ -812,11 +971,12 @@ func (s *Server) handlePutCluster(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnprocessableEntity, "validation_error", err.Error())
 		return
 	}
-	saved, err := s.opts.Store.UpsertCluster(r.Context(), c, "admin")
+	saved, err := s.opts.Store.UpsertCluster(r.Context(), c, actorName(r))
 	if err != nil {
 		writeStoreErr(w, err)
 		return
 	}
+	s.recordAudit(r, "", "cluster.upsert", "cluster", c.Name, "SUCCESS")
 	writeJSON(w, http.StatusOK, saved)
 }
 
@@ -840,6 +1000,9 @@ func (s *Server) handleDeleteCluster(w http.ResponseWriter, r *http.Request) {
 // --- ProviderPools ---
 
 func (s *Server) handleListPools(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requirePlatformAdmin(w, r); !ok {
+		return
+	}
 	items, err := s.opts.Store.ListProviderPools(r.Context())
 	if err != nil {
 		writeStoreErr(w, err)
@@ -862,11 +1025,12 @@ func (s *Server) handlePutPool(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnprocessableEntity, "validation_error", err.Error())
 		return
 	}
-	saved, err := s.opts.Store.UpsertProviderPool(r.Context(), p, "admin")
+	saved, err := s.opts.Store.UpsertProviderPool(r.Context(), p, actorName(r))
 	if err != nil {
 		writeStoreErr(w, err)
 		return
 	}
+	s.recordAudit(r, "", "pool.upsert", "provider_pool", p.Name, "SUCCESS")
 	writeJSON(w, http.StatusOK, saved)
 }
 
@@ -890,6 +1054,9 @@ func (s *Server) handleDeletePool(w http.ResponseWriter, r *http.Request) {
 // --- FallbackPolicies ---
 
 func (s *Server) handleListFallbacks(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requirePlatformAdmin(w, r); !ok {
+		return
+	}
 	items, err := s.opts.Store.ListFallbackPolicies(r.Context())
 	if err != nil {
 		writeStoreErr(w, err)
@@ -912,11 +1079,12 @@ func (s *Server) handlePutFallback(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnprocessableEntity, "validation_error", err.Error())
 		return
 	}
-	saved, err := s.opts.Store.UpsertFallbackPolicy(r.Context(), f, "admin")
+	saved, err := s.opts.Store.UpsertFallbackPolicy(r.Context(), f, actorName(r))
 	if err != nil {
 		writeStoreErr(w, err)
 		return
 	}
+	s.recordAudit(r, "", "fallback.upsert", "fallback_policy", f.Name, "SUCCESS")
 	writeJSON(w, http.StatusOK, saved)
 }
 
@@ -924,16 +1092,21 @@ func (s *Server) handleDeleteFallback(w http.ResponseWriter, r *http.Request) {
 	if _, ok := requirePlatformAdmin(w, r); !ok {
 		return
 	}
-	if err := s.opts.Store.DeleteFallbackPolicy(r.Context(), r.PathValue("name"), actorName(r)); err != nil {
+	name := r.PathValue("name")
+	if err := s.opts.Store.DeleteFallbackPolicy(r.Context(), name, actorName(r)); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
+	s.recordAudit(r, "", "fallback.delete", "fallback_policy", name, "SUCCESS")
 	w.WriteHeader(http.StatusNoContent)
 }
 
 // --- RateLimitPolicies & QuotaPolicies ---
 
 func (s *Server) handleListRateLimits(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requirePlatformAdmin(w, r); !ok {
+		return
+	}
 	items, err := s.opts.Store.ListRateLimitPolicies(r.Context())
 	if err != nil {
 		writeStoreErr(w, err)
@@ -956,11 +1129,12 @@ func (s *Server) handlePutRateLimit(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnprocessableEntity, "validation_error", err.Error())
 		return
 	}
-	saved, err := s.opts.Store.UpsertRateLimitPolicy(r.Context(), rl, "admin")
+	saved, err := s.opts.Store.UpsertRateLimitPolicy(r.Context(), rl, actorName(r))
 	if err != nil {
 		writeStoreErr(w, err)
 		return
 	}
+	s.recordAudit(r, "", "ratelimit.upsert", "rate_limit_policy", rl.Name, "SUCCESS")
 	writeJSON(w, http.StatusOK, saved)
 }
 
@@ -968,14 +1142,19 @@ func (s *Server) handleDeleteRateLimit(w http.ResponseWriter, r *http.Request) {
 	if _, ok := requirePlatformAdmin(w, r); !ok {
 		return
 	}
-	if err := s.opts.Store.DeleteRateLimitPolicy(r.Context(), r.PathValue("name"), actorName(r)); err != nil {
+	name := r.PathValue("name")
+	if err := s.opts.Store.DeleteRateLimitPolicy(r.Context(), name, actorName(r)); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
+	s.recordAudit(r, "", "ratelimit.delete", "rate_limit_policy", name, "SUCCESS")
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleListQuotas(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requirePlatformAdmin(w, r); !ok {
+		return
+	}
 	items, err := s.opts.Store.ListQuotaPolicies(r.Context())
 	if err != nil {
 		writeStoreErr(w, err)
@@ -998,11 +1177,12 @@ func (s *Server) handlePutQuota(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnprocessableEntity, "validation_error", err.Error())
 		return
 	}
-	saved, err := s.opts.Store.UpsertQuotaPolicy(r.Context(), qp, "admin")
+	saved, err := s.opts.Store.UpsertQuotaPolicy(r.Context(), qp, actorName(r))
 	if err != nil {
 		writeStoreErr(w, err)
 		return
 	}
+	s.recordAudit(r, "", "quota.upsert", "quota_policy", qp.Name, "SUCCESS")
 	writeJSON(w, http.StatusOK, saved)
 }
 
@@ -1010,16 +1190,21 @@ func (s *Server) handleDeleteQuota(w http.ResponseWriter, r *http.Request) {
 	if _, ok := requirePlatformAdmin(w, r); !ok {
 		return
 	}
-	if err := s.opts.Store.DeleteQuotaPolicy(r.Context(), r.PathValue("name"), actorName(r)); err != nil {
+	name := r.PathValue("name")
+	if err := s.opts.Store.DeleteQuotaPolicy(r.Context(), name, actorName(r)); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
+	s.recordAudit(r, "", "quota.delete", "quota_policy", name, "SUCCESS")
 	w.WriteHeader(http.StatusNoContent)
 }
 
 // --- RouteConfigs ---
 
 func (s *Server) handleListRoutes(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requirePlatformAdmin(w, r); !ok {
+		return
+	}
 	items, err := s.opts.Store.ListRouteConfigs(r.Context())
 	if err != nil {
 		writeStoreErr(w, err)
@@ -1042,11 +1227,12 @@ func (s *Server) handlePutRoute(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnprocessableEntity, "validation_error", err.Error())
 		return
 	}
-	saved, err := s.opts.Store.UpsertRouteConfig(r.Context(), rc, "admin")
+	saved, err := s.opts.Store.UpsertRouteConfig(r.Context(), rc, actorName(r))
 	if err != nil {
 		writeStoreErr(w, err)
 		return
 	}
+	s.recordAudit(r, "", "route.upsert", "route_config", rc.Name, "SUCCESS")
 	writeJSON(w, http.StatusOK, saved)
 }
 
@@ -1054,10 +1240,12 @@ func (s *Server) handleDeleteRoute(w http.ResponseWriter, r *http.Request) {
 	if _, ok := requirePlatformAdmin(w, r); !ok {
 		return
 	}
-	if err := s.opts.Store.DeleteRouteConfig(r.Context(), r.PathValue("name"), actorName(r)); err != nil {
+	name := r.PathValue("name")
+	if err := s.opts.Store.DeleteRouteConfig(r.Context(), name, actorName(r)); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
+	s.recordAudit(r, "", "route.delete", "route_config", name, "SUCCESS")
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -1102,10 +1290,12 @@ func (s *Server) handleDeleteNodeGrant(w http.ResponseWriter, r *http.Request) {
 	if _, ok := requirePlatformAdmin(w, r); !ok {
 		return
 	}
-	if err := s.opts.Store.DeleteNodeGrant(r.Context(), r.PathValue("grant_id"), actorName(r)); err != nil {
+	grantID := r.PathValue("grant_id")
+	if err := s.opts.Store.DeleteNodeGrant(r.Context(), grantID, actorName(r)); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
+	s.recordAudit(r, "", "node_grant.delete", "node_grant", grantID, "SUCCESS")
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -1211,6 +1401,10 @@ func (s *Server) handleRollbackRevision(w http.ResponseWriter, r *http.Request) 
 // --- C3 AuthN / Users / Tokens / Audit ---
 
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
+	if s.opts.AllowRegistration != nil && !*s.opts.AllowRegistration {
+		writeErr(w, http.StatusForbidden, "registration_disabled", "self-registration is disabled by platform administrator")
+		return
+	}
 	var req struct {
 		Username string `json:"username"`
 		Email    string `json:"email"`
@@ -1296,13 +1490,15 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "jwt_issue_failed", err.Error())
 		return
 	}
+	refreshTok, _, _ := s.opts.JWT.IssueRefresh(*u)
 	roles, _ := s.opts.Store.ListUserTeamRoles(r.Context(), u.UserID)
 	u.PasswordHash = ""
 	writeJSON(w, http.StatusOK, map[string]any{
-		"access_token": tok,
-		"expires_at":   exp,
-		"user":         u,
-		"team_roles":   roles,
+		"access_token":  tok,
+		"refresh_token": refreshTok,
+		"expires_at":    exp,
+		"user":          u,
+		"team_roles":    roles,
 	})
 }
 
@@ -1381,6 +1577,10 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "unauthorized", "authentication required")
 		return
 	}
+	if p.UserID == "system-admin" || p.UserID == "dev-admin" {
+		writeErr(w, http.StatusBadRequest, "ephemeral_principal", "cannot create personal API token for static admin/dev principal; sign in with a user account first")
+		return
+	}
 	var req struct {
 		Name   string   `json:"name"`
 		Scopes []string `json:"scopes"`
@@ -1416,10 +1616,12 @@ func (s *Server) handleRevokeToken(w http.ResponseWriter, r *http.Request) {
 	if p != nil && !p.IsPlatformAdmin {
 		uid = p.UserID
 	}
-	if err := s.opts.Store.RevokeAPIToken(r.Context(), r.PathValue("token_id"), uid); err != nil {
+	tokenID := r.PathValue("token_id")
+	if err := s.opts.Store.RevokeAPIToken(r.Context(), tokenID, uid); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
+	s.recordAudit(r, "", "api_token.revoke", "cp_api_token", tokenID, "SUCCESS")
 	w.WriteHeader(http.StatusNoContent)
 }
 

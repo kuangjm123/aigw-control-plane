@@ -128,12 +128,18 @@ func runSecret(server, token string, args []string) {
 		body := map[string]any{"name": name, "kind": *kind, "purpose": *purpose}
 		switch *kind {
 		case "GENERIC":
+			if strings.TrimSpace(*fromFile) == "" {
+				fatalf("--from-file is required for GENERIC secret")
+			}
 			b, err := os.ReadFile(*fromFile)
 			if err != nil {
 				fatalf("read %s: %v", *fromFile, err)
 			}
 			body["value"] = strings.TrimSpace(string(b))
 		case "TLS_CERTIFICATE":
+			if strings.TrimSpace(*certFile) == "" || strings.TrimSpace(*keyFile) == "" {
+				fatalf("--cert and --key are required for TLS_CERTIFICATE secret")
+			}
 			c, err := os.ReadFile(*certFile)
 			if err != nil {
 				fatalf("read cert: %v", err)
@@ -145,11 +151,16 @@ func runSecret(server, token string, args []string) {
 			body["cert_pem"] = string(c)
 			body["key_pem"] = string(k)
 		case "VALIDATION_CONTEXT":
+			if strings.TrimSpace(*caFile) == "" {
+				fatalf("--ca is required for VALIDATION_CONTEXT secret")
+			}
 			ca, err := os.ReadFile(*caFile)
 			if err != nil {
 				fatalf("read ca: %v", err)
 			}
 			body["ca_pem"] = string(ca)
+		default:
+			fatalf("unsupported secret --kind %q (expected GENERIC | TLS_CERTIFICATE | VALIDATION_CONTEXT)", *kind)
 		}
 		fmt.Println(string(doJSON(server, token, http.MethodPost, "/api/v1/secrets", body)))
 	default:
@@ -166,6 +177,9 @@ func runVK(server, token string, args []string) {
 		fs := flag.NewFlagSet("vk list", flag.ExitOnError)
 		team := fs.String("team", "", "team_id")
 		_ = fs.Parse(args[1:])
+		if strings.TrimSpace(*team) == "" {
+			fatalf("--team is required for vk list")
+		}
 		fmt.Println(string(doRaw(server, token, http.MethodGet, "/api/v1/teams/"+*team+"/virtual-keys", nil)))
 	case "create":
 		fs := flag.NewFlagSet("vk create", flag.ExitOnError)
@@ -175,6 +189,9 @@ func runVK(server, token string, args []string) {
 		models := fs.String("models", "*", "comma-separated allowed models")
 		routes := fs.String("routes", "*", "comma-separated allowed routes")
 		_ = fs.Parse(args[1:])
+		if strings.TrimSpace(*team) == "" || strings.TrimSpace(*member) == "" {
+			fatalf("--team and --member are required for vk create")
+		}
 		body := map[string]any{
 			"member_id":            *member,
 			"verifier_secret_name": *verifier,

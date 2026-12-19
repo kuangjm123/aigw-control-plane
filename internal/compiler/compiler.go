@@ -114,7 +114,6 @@ func (c *Compiler) CompileForNode(nodeID string, grant *domain.NodeGrant, bundle
 
 	// 2. Filter ProviderPools (keep targets whose cluster is permitted).
 	poolResources := make(map[string]*anypb.Any)
-	keptPools := make(map[string]struct{})
 	for _, p := range bundle.ProviderPools {
 		var keptTargets []*aigwv1.ProviderTarget
 		for _, t := range p.Targets {
@@ -143,7 +142,6 @@ func (c *Compiler) CompileForNode(nodeID string, grant *domain.NodeGrant, bundle
 		if len(keptTargets) == 0 {
 			continue
 		}
-		keptPools[p.Name] = struct{}{}
 		var cd *aigwv1.Cooldown
 		if p.Cooldown != nil {
 			cd = &aigwv1.Cooldown{
@@ -261,9 +259,14 @@ func (c *Compiler) CompileForNode(nodeID string, grant *domain.NodeGrant, bundle
 		tmResources[name] = anyMsg
 	}
 
+	now := time.Now().UTC()
 	vkResources := make(map[string]*anypb.Any)
 	for _, vk := range bundle.VirtualKeys {
 		if grant != nil && len(grant.AllowedTeams) > 0 && !slices.Contains(grant.AllowedTeams, vk.TeamID) {
+			continue
+		}
+		// Enforce VirtualKey expiration at compile time so expired keys are revoked.
+		if vk.ExpiresAt != nil && now.After(*vk.ExpiresAt) {
 			continue
 		}
 		if vk.VerifierSecretName != "" {
@@ -497,7 +500,11 @@ func buildEnvoyCluster(c domain.Cluster) (*clusterv3.Cluster, error) {
 }
 
 func buildLoadAssignment(clusterName string, eps []domain.Endpoint) *endpointv3.ClusterLoadAssignment {
-	var lbEps []*endpointv3.LbEndpoint
+	type locKey struct {
+		region, zone, subZone string
+	}
+	groups := make(map[locKey][]*endpointv3.LbEndpoint)
+	var order []locKey
 	for _, ep := range eps {
 		if !ep.Enabled {
 			continue
@@ -506,7 +513,11 @@ func buildLoadAssignment(clusterName string, eps []domain.Endpoint) *endpointv3.
 		if w == 0 {
 			w = 1
 		}
-		lbEps = append(lbEps, &endpointv3.LbEndpoint{
+		k := locKey{region: ep.LocalityRegion, zone: ep.LocalityZone, subZone: ep.LocalitySubZone}
+		if _, seen := groups[k]; !seen {
+			order = append(order, k)
+		}
+		groups[k] = append(groups[k], &endpointv3.LbEndpoint{
 			HostIdentifier: &endpointv3.LbEndpoint_Endpoint{
 				Endpoint: &endpointv3.Endpoint{
 					Address: &corev3.Address{
@@ -524,9 +535,26 @@ func buildLoadAssignment(clusterName string, eps []domain.Endpoint) *endpointv3.
 			LoadBalancingWeight: wrapperspb.UInt32(w),
 		})
 	}
-	var localities []*endpointv3.LocalityLbEndpoints
-	if len(lbEps) > 0 {
-		localities = []*endpointv3.LocalityLbEndpoints{{LbEndpoints: lbEps}}
+	sort.Slice(order, func(i, j int) bool {
+		if order[i].region != order[j].region {
+			return order[i].region < order[j].region
+		}
+		if order[i].zone != order[j].zone {
+			return order[i].zone < order[j].zone
+		}
+		return order[i].subZone < order[j].subZone
+	})
+	localities := make([]*endpointv3.LocalityLbEndpoints, 0, len(order))
+	for _, k := range order {
+		lle := &endpointv3.LocalityLbEndpoints{LbEndpoints: groups[k]}
+		if k.region != "" || k.zone != "" || k.subZone != "" {
+			lle.Locality = &corev3.Locality{
+				Region:  k.region,
+				Zone:    k.zone,
+				SubZone: k.subZone,
+			}
+		}
+		localities = append(localities, lle)
 	}
 	return &endpointv3.ClusterLoadAssignment{
 		ClusterName: clusterName,
@@ -577,16 +605,30 @@ func buildRouteConfiguration(rc domain.RouteConfig) (*routev3.RouteConfiguration
 				Match:  match,
 				Action: &routev3.Route_Route{Route: ra},
 			}
-			for k, val := range r.RequestHeadersToAdd {
-				pbRoute.RequestHeadersToAdd = append(pbRoute.RequestHeadersToAdd, &corev3.HeaderValueOption{
-					Header: &corev3.HeaderValue{Key: k, Value: val},
-				})
+			if len(r.RequestHeadersToAdd) > 0 {
+				keys := make([]string, 0, len(r.RequestHeadersToAdd))
+				for k := range r.RequestHeadersToAdd {
+					keys = append(keys, k)
+				}
+				sort.Strings(keys)
+				for _, k := range keys {
+					pbRoute.RequestHeadersToAdd = append(pbRoute.RequestHeadersToAdd, &corev3.HeaderValueOption{
+						Header: &corev3.HeaderValue{Key: k, Value: r.RequestHeadersToAdd[k]},
+					})
+				}
 			}
 			pbRoute.RequestHeadersToRemove = append([]string(nil), r.RequestHeadersRemove...)
-			for k, val := range r.ResponseHeadersToAdd {
-				pbRoute.ResponseHeadersToAdd = append(pbRoute.ResponseHeadersToAdd, &corev3.HeaderValueOption{
-					Header: &corev3.HeaderValue{Key: k, Value: val},
-				})
+			if len(r.ResponseHeadersToAdd) > 0 {
+				keys := make([]string, 0, len(r.ResponseHeadersToAdd))
+				for k := range r.ResponseHeadersToAdd {
+					keys = append(keys, k)
+				}
+				sort.Strings(keys)
+				for _, k := range keys {
+					pbRoute.ResponseHeadersToAdd = append(pbRoute.ResponseHeadersToAdd, &corev3.HeaderValueOption{
+						Header: &corev3.HeaderValue{Key: k, Value: r.ResponseHeadersToAdd[k]},
+					})
+				}
 			}
 			pbRoute.ResponseHeadersToRemove = append([]string(nil), r.ResponseHeadersRemove...)
 

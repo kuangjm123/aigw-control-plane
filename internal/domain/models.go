@@ -26,16 +26,16 @@ const (
 
 // Team represents an AI gateway tenant team.
 type Team struct {
-	TeamID                 string    `json:"team_id"`
-	DisplayName            string    `json:"display_name"`
-	Status                 string    `json:"status"` // ACTIVE | DISABLED
-	DefaultRateLimitPolicy string    `json:"default_rate_limit_policy,omitempty"`
-	DefaultQuotaPolicy     string    `json:"default_quota_policy,omitempty"`
-	Source                 string    `json:"source"`
-	SourceRef              string    `json:"source_ref,omitempty"`
-	Version                int64     `json:"version"`
-	CreatedAt              time.Time `json:"created_at"`
-	UpdatedAt              time.Time `json:"updated_at"`
+	TeamID                 string    `json:"team_id" yaml:"team_id"`
+	DisplayName            string    `json:"display_name" yaml:"display_name"`
+	Status                 string    `json:"status" yaml:"status"` // ACTIVE | DISABLED
+	DefaultRateLimitPolicy string    `json:"default_rate_limit_policy,omitempty" yaml:"default_rate_limit_policy,omitempty"`
+	DefaultQuotaPolicy     string    `json:"default_quota_policy,omitempty" yaml:"default_quota_policy,omitempty"`
+	Source                 string    `json:"source" yaml:"-"`
+	SourceRef              string    `json:"source_ref,omitempty" yaml:"-"`
+	Version                int64     `json:"version" yaml:"-"`
+	CreatedAt              time.Time `json:"created_at" yaml:"-"`
+	UpdatedAt              time.Time `json:"updated_at" yaml:"-"`
 }
 
 // TeamMember binds a stable member_id to a team (maps to TeamMemberConfig).
@@ -110,14 +110,6 @@ type SecretVersion struct {
 	CreatedAt     time.Time
 }
 
-// DecryptedSecret is used strictly in memory by the snapshot compiler.
-type DecryptedSecret struct {
-	Name    string
-	Kind    SecretKind
-	Version int
-	Payload []byte
-}
-
 // Endpoint defines one upstream socket endpoint for a Cluster.
 type Endpoint struct {
 	LocalityRegion  string            `json:"locality_region,omitempty" yaml:"locality_region,omitempty"`
@@ -132,27 +124,27 @@ type Endpoint struct {
 
 // Cluster defines an upstream CDS Cluster + optional AI provider metadata.
 type Cluster struct {
-	Name                 string     `json:"name" yaml:"name"`
-	DiscoveryType        string     `json:"discovery_type" yaml:"discovery_type"` // STATIC | STRICT_DNS | EDS
-	EDSServiceName       string     `json:"eds_service_name,omitempty" yaml:"eds_service_name,omitempty"`
-	LBPolicy             string     `json:"lb_policy" yaml:"lb_policy"` // ROUND_ROBIN | LEAST_REQUEST | RANDOM
-	ConnectTimeoutMs     int        `json:"connect_timeout_ms" yaml:"connect_timeout_ms"`
-	MaxConnections       int        `json:"max_connections" yaml:"max_connections"`
-	MaxRequestsPerConn   int        `json:"max_requests_per_conn" yaml:"max_requests_per_conn"`
-	TLSEnabled           bool       `json:"tls_enabled" yaml:"tls_enabled"`
-	TLSSNI               string     `json:"tls_sni,omitempty" yaml:"tls_sni,omitempty"`
-	TLSClientCertSecret  string     `json:"tls_client_cert_secret,omitempty" yaml:"tls_client_cert_secret,omitempty"`
-	TLSValidationSecret  string     `json:"tls_validation_secret,omitempty" yaml:"tls_validation_secret,omitempty"`
-	AIProvider           string     `json:"ai_provider,omitempty" yaml:"ai_provider,omitempty"`
-	AIBaseURL            string     `json:"ai_base_url,omitempty" yaml:"ai_base_url,omitempty"`
-	AIAPIStyle           string     `json:"ai_api_style,omitempty" yaml:"ai_api_style,omitempty"`
-	AISupportsStreaming  bool       `json:"ai_supports_streaming" yaml:"ai_supports_streaming"`
-	Endpoints            []Endpoint `json:"endpoints" yaml:"endpoints"`
-	Source               string     `json:"source" yaml:"-"`
-	SourceRef            string     `json:"source_ref,omitempty" yaml:"-"`
-	Version              int64      `json:"version" yaml:"-"`
-	CreatedAt            time.Time  `json:"created_at" yaml:"-"`
-	UpdatedAt            time.Time  `json:"updated_at" yaml:"-"`
+	Name                string     `json:"name" yaml:"name"`
+	DiscoveryType       string     `json:"discovery_type" yaml:"discovery_type"` // STATIC | STRICT_DNS | EDS
+	EDSServiceName      string     `json:"eds_service_name,omitempty" yaml:"eds_service_name,omitempty"`
+	LBPolicy            string     `json:"lb_policy" yaml:"lb_policy"` // ROUND_ROBIN | LEAST_REQUEST | RANDOM
+	ConnectTimeoutMs    int        `json:"connect_timeout_ms" yaml:"connect_timeout_ms"`
+	MaxConnections      int        `json:"max_connections" yaml:"max_connections"`
+	MaxRequestsPerConn  int        `json:"max_requests_per_conn" yaml:"max_requests_per_conn"`
+	TLSEnabled          bool       `json:"tls_enabled" yaml:"tls_enabled"`
+	TLSSNI              string     `json:"tls_sni,omitempty" yaml:"tls_sni,omitempty"`
+	TLSClientCertSecret string     `json:"tls_client_cert_secret,omitempty" yaml:"tls_client_cert_secret,omitempty"`
+	TLSValidationSecret string     `json:"tls_validation_secret,omitempty" yaml:"tls_validation_secret,omitempty"`
+	AIProvider          string     `json:"ai_provider,omitempty" yaml:"ai_provider,omitempty"`
+	AIBaseURL           string     `json:"ai_base_url,omitempty" yaml:"ai_base_url,omitempty"`
+	AIAPIStyle          string     `json:"ai_api_style,omitempty" yaml:"ai_api_style,omitempty"`
+	AISupportsStreaming bool       `json:"ai_supports_streaming" yaml:"ai_supports_streaming"`
+	Endpoints           []Endpoint `json:"endpoints" yaml:"endpoints"`
+	Source              string     `json:"source" yaml:"-"`
+	SourceRef           string     `json:"source_ref,omitempty" yaml:"-"`
+	Version             int64      `json:"version" yaml:"-"`
+	CreatedAt           time.Time  `json:"created_at" yaml:"-"`
+	UpdatedAt           time.Time  `json:"updated_at" yaml:"-"`
 }
 
 // ModelMapping renames requested_model to upstream_model for a target.
@@ -193,57 +185,57 @@ type ProviderPool struct {
 
 // FallbackPolicy maps to govoy.aigw.v1.FallbackPolicy.
 type FallbackPolicy struct {
-	Name                    string    `json:"name"`
-	Triggers                []string  `json:"triggers"`
-	TargetRefs              []string  `json:"target_refs"`
-	MaxAttempts             uint32    `json:"max_attempts"`
-	TotalTimeoutMs          *int64    `json:"total_timeout_ms,omitempty"`
-	PerTryTimeoutMs         *int64    `json:"per_try_timeout_ms,omitempty"`
-	RespectRetryAfter       bool      `json:"respect_retry_after"`
-	MaxRetryAfterMs         *int64    `json:"max_retry_after_ms,omitempty"`
-	AllowRetryNonIdempotent bool      `json:"allow_retry_non_idempotent"`
-	RetriableStatusCodes    []uint32  `json:"retriable_status_codes,omitempty"`
-	Source                  string    `json:"source"`
-	SourceRef               string    `json:"source_ref,omitempty"`
-	Version                 int64     `json:"version"`
-	CreatedAt               time.Time `json:"created_at"`
-	UpdatedAt               time.Time `json:"updated_at"`
+	Name                    string    `json:"name" yaml:"name"`
+	Triggers                []string  `json:"triggers" yaml:"triggers"`
+	TargetRefs              []string  `json:"target_refs" yaml:"target_refs"`
+	MaxAttempts             uint32    `json:"max_attempts" yaml:"max_attempts"`
+	TotalTimeoutMs          *int64    `json:"total_timeout_ms,omitempty" yaml:"total_timeout_ms,omitempty"`
+	PerTryTimeoutMs         *int64    `json:"per_try_timeout_ms,omitempty" yaml:"per_try_timeout_ms,omitempty"`
+	RespectRetryAfter       bool      `json:"respect_retry_after" yaml:"respect_retry_after"`
+	MaxRetryAfterMs         *int64    `json:"max_retry_after_ms,omitempty" yaml:"max_retry_after_ms,omitempty"`
+	AllowRetryNonIdempotent bool      `json:"allow_retry_non_idempotent" yaml:"allow_retry_non_idempotent"`
+	RetriableStatusCodes    []uint32  `json:"retriable_status_codes,omitempty" yaml:"retriable_status_codes,omitempty"`
+	Source                  string    `json:"source" yaml:"-"`
+	SourceRef               string    `json:"source_ref,omitempty" yaml:"-"`
+	Version                 int64     `json:"version" yaml:"-"`
+	CreatedAt               time.Time `json:"created_at" yaml:"-"`
+	UpdatedAt               time.Time `json:"updated_at" yaml:"-"`
 }
 
 // RateLimitPolicy maps to govoy.aigw.v1.RateLimitPolicy.
 type RateLimitPolicy struct {
-	Name               string    `json:"name"`
-	Scope              string    `json:"scope"`
-	QPM                *uint64   `json:"qpm,omitempty"`
-	TPM                *uint64   `json:"tpm,omitempty"`
-	Concurrency        *uint32   `json:"concurrency,omitempty"`
-	FailureMode        string    `json:"failure_mode"`
-	OperationTimeoutMs *int64    `json:"operation_timeout_ms,omitempty"`
-	Estimation         string    `json:"estimation"`
-	Backend            string    `json:"backend"`
-	Source             string    `json:"source"`
-	SourceRef          string    `json:"source_ref,omitempty"`
-	Version            int64     `json:"version"`
-	CreatedAt          time.Time `json:"created_at"`
-	UpdatedAt          time.Time `json:"updated_at"`
+	Name               string    `json:"name" yaml:"name"`
+	Scope              string    `json:"scope" yaml:"scope"`
+	QPM                *uint64   `json:"qpm,omitempty" yaml:"qpm,omitempty"`
+	TPM                *uint64   `json:"tpm,omitempty" yaml:"tpm,omitempty"`
+	Concurrency        *uint32   `json:"concurrency,omitempty" yaml:"concurrency,omitempty"`
+	FailureMode        string    `json:"failure_mode" yaml:"failure_mode"`
+	OperationTimeoutMs *int64    `json:"operation_timeout_ms,omitempty" yaml:"operation_timeout_ms,omitempty"`
+	Estimation         string    `json:"estimation" yaml:"estimation"`
+	Backend            string    `json:"backend" yaml:"backend"`
+	Source             string    `json:"source" yaml:"-"`
+	SourceRef          string    `json:"source_ref,omitempty" yaml:"-"`
+	Version            int64     `json:"version" yaml:"-"`
+	CreatedAt          time.Time `json:"created_at" yaml:"-"`
+	UpdatedAt          time.Time `json:"updated_at" yaml:"-"`
 }
 
 // QuotaPolicy maps to govoy.aigw.v1.QuotaPolicy.
 type QuotaPolicy struct {
-	Name           string    `json:"name"`
-	Period         string    `json:"period"`
-	Timezone       string    `json:"timezone"`
-	Unit           string    `json:"unit"`
-	Currency       string    `json:"currency,omitempty"`
-	HardLimit      uint64    `json:"hard_limit"`
-	SoftLimit      *uint64   `json:"soft_limit,omitempty"`
-	MaxReservation uint64    `json:"max_reservation"`
-	FailureMode    string    `json:"failure_mode"`
-	Source         string    `json:"source"`
-	SourceRef      string    `json:"source_ref,omitempty"`
-	Version        int64     `json:"version"`
-	CreatedAt      time.Time `json:"created_at"`
-	UpdatedAt      time.Time `json:"updated_at"`
+	Name           string    `json:"name" yaml:"name"`
+	Period         string    `json:"period" yaml:"period"`
+	Timezone       string    `json:"timezone" yaml:"timezone"`
+	Unit           string    `json:"unit" yaml:"unit"`
+	Currency       string    `json:"currency,omitempty" yaml:"currency,omitempty"`
+	HardLimit      uint64    `json:"hard_limit" yaml:"hard_limit"`
+	SoftLimit      *uint64   `json:"soft_limit,omitempty" yaml:"soft_limit,omitempty"`
+	MaxReservation uint64    `json:"max_reservation" yaml:"max_reservation"`
+	FailureMode    string    `json:"failure_mode" yaml:"failure_mode"`
+	Source         string    `json:"source" yaml:"-"`
+	SourceRef      string    `json:"source_ref,omitempty" yaml:"-"`
+	Version        int64     `json:"version" yaml:"-"`
+	CreatedAt      time.Time `json:"created_at" yaml:"-"`
+	UpdatedAt      time.Time `json:"updated_at" yaml:"-"`
 }
 
 // ModelRoute routes a requested model to a provider pool.
@@ -325,19 +317,19 @@ type RouteConfig struct {
 // NodeGrant authorizes an mTLS peer identity to host specific nodes, teams,
 // clusters, routes, and downstream listener secrets.
 type NodeGrant struct {
-	GrantID          string    `json:"grant_id"`
-	PeerIdentity     string    `json:"peer_identity"`
-	AllowedNodeIDs   []string  `json:"allowed_node_ids"`
-	AllowedTeams     []string  `json:"allowed_teams"`
-	AllowedClusters  []string  `json:"allowed_clusters"`
-	RouteConfigNames []string  `json:"route_config_names"`
-	ListenerSecrets  []string  `json:"listener_secrets"`
-	Description      string    `json:"description,omitempty"`
-	Source           string    `json:"source"`
-	SourceRef        string    `json:"source_ref,omitempty"`
-	Version          int64     `json:"version"`
-	CreatedAt        time.Time `json:"created_at"`
-	UpdatedAt        time.Time `json:"updated_at"`
+	GrantID          string    `json:"grant_id" yaml:"grant_id"`
+	PeerIdentity     string    `json:"peer_identity" yaml:"peer_identity"`
+	AllowedNodeIDs   []string  `json:"allowed_node_ids" yaml:"allowed_node_ids"`
+	AllowedTeams     []string  `json:"allowed_teams" yaml:"allowed_teams"`
+	AllowedClusters  []string  `json:"allowed_clusters" yaml:"allowed_clusters"`
+	RouteConfigNames []string  `json:"route_config_names" yaml:"route_config_names"`
+	ListenerSecrets  []string  `json:"listener_secrets" yaml:"listener_secrets"`
+	Description      string    `json:"description,omitempty" yaml:"description,omitempty"`
+	Source           string    `json:"source" yaml:"-"`
+	SourceRef        string    `json:"source_ref,omitempty" yaml:"-"`
+	Version          int64     `json:"version" yaml:"-"`
+	CreatedAt        time.Time `json:"created_at" yaml:"-"`
+	UpdatedAt        time.Time `json:"updated_at" yaml:"-"`
 }
 
 // ConfigRevision records each committed configuration mutation.
@@ -378,17 +370,17 @@ type APIToken struct {
 
 // AuditLog is an immutable control-plane management audit record.
 type AuditLog struct {
-	AuditID      int64             `json:"audit_id"`
-	OccurredAt   time.Time         `json:"occurred_at"`
-	ActorUserID  string            `json:"actor_user_id"`
-	ActorType    string            `json:"actor_type"`
-	TeamID       string            `json:"team_id,omitempty"`
-	Action       string            `json:"action"`
-	ResourceType string            `json:"resource_type"`
-	ResourceID   string            `json:"resource_id"`
-	SourceIP     string            `json:"source_ip,omitempty"`
-	DiffRedacted map[string]any    `json:"diff_redacted,omitempty"`
-	Result       string            `json:"result"`
+	AuditID      int64          `json:"audit_id"`
+	OccurredAt   time.Time      `json:"occurred_at"`
+	ActorUserID  string         `json:"actor_user_id"`
+	ActorType    string         `json:"actor_type"`
+	TeamID       string         `json:"team_id,omitempty"`
+	Action       string         `json:"action"`
+	ResourceType string         `json:"resource_type"`
+	ResourceID   string         `json:"resource_id"`
+	SourceIP     string         `json:"source_ip,omitempty"`
+	DiffRedacted map[string]any `json:"diff_redacted,omitempty"`
+	Result       string         `json:"result"`
 }
 
 // TypeSyncState tracks ACK/NACK status for one TypeURL on a data-plane node.
@@ -413,17 +405,17 @@ type NodeSyncStatus struct {
 // FullConfigBundle is a consistent snapshot of all control-plane config
 // tables read at a specific revision for xDS compilation.
 type FullConfigBundle struct {
-	Revision         int64
-	Teams            []Team
-	TeamMembers      []TeamMember
-	VirtualKeys      []VirtualKey
-	Secrets          []SecretMeta
-	SecretVersions   map[string]SecretVersion // keyed by secret_name (active version)
-	Clusters         []Cluster
-	ProviderPools    []ProviderPool
-	FallbackPolicies []FallbackPolicy
+	Revision          int64
+	Teams             []Team
+	TeamMembers       []TeamMember
+	VirtualKeys       []VirtualKey
+	Secrets           []SecretMeta
+	SecretVersions    map[string]SecretVersion // keyed by secret_name (active version)
+	Clusters          []Cluster
+	ProviderPools     []ProviderPool
+	FallbackPolicies  []FallbackPolicy
 	RateLimitPolicies []RateLimitPolicy
-	QuotaPolicies    []QuotaPolicy
-	RouteConfigs     []RouteConfig
-	NodeGrants       []NodeGrant
+	QuotaPolicies     []QuotaPolicy
+	RouteConfigs      []RouteConfig
+	NodeGrants        []NodeGrant
 }

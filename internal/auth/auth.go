@@ -151,19 +151,30 @@ type jwtClaims struct {
 	Sub             string `json:"sub"`
 	Username        string `json:"username"`
 	IsPlatformAdmin bool   `json:"adm,omitempty"`
+	TokenType       string `json:"typ,omitempty"` // "access" | "refresh"
 	Iat             int64  `json:"iat"`
 	Exp             int64  `json:"exp"`
 }
 
-// Issue signs a JWT for user u.
+// Issue signs an access JWT for user u.
 func (m *JWTManager) Issue(u domain.CPUser) (string, time.Time, error) {
+	return m.sign(u, "access", m.ttl)
+}
+
+// IssueRefresh signs a long-lived (7-day) refresh JWT for user u.
+func (m *JWTManager) IssueRefresh(u domain.CPUser) (string, time.Time, error) {
+	return m.sign(u, "refresh", 7*24*time.Hour)
+}
+
+func (m *JWTManager) sign(u domain.CPUser, tokType string, ttl time.Duration) (string, time.Time, error) {
 	now := time.Now().UTC()
-	exp := now.Add(m.ttl)
+	exp := now.Add(ttl)
 	hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
 	claimsBytes, err := json.Marshal(jwtClaims{
 		Sub:             u.UserID,
 		Username:        u.Username,
 		IsPlatformAdmin: u.IsPlatformAdmin,
+		TokenType:       tokType,
 		Iat:             now.Unix(),
 		Exp:             exp.Unix(),
 	})
@@ -178,11 +189,34 @@ func (m *JWTManager) Issue(u domain.CPUser) (string, time.Time, error) {
 	return signingInput + "." + sig, exp, nil
 }
 
-// Verify validates a JWT and returns its claims.
+// Verify validates an access JWT and returns its claims.
 func (m *JWTManager) Verify(token string) (userID, username string, isAdmin bool, err error) {
+	c, err := m.parseAndVerify(token)
+	if err != nil {
+		return "", "", false, err
+	}
+	if c.TokenType == "refresh" {
+		return "", "", false, errors.New("refresh token cannot be used as access token")
+	}
+	return c.Sub, c.Username, c.IsPlatformAdmin, nil
+}
+
+// VerifyRefresh validates a refresh JWT and returns the user ID.
+func (m *JWTManager) VerifyRefresh(token string) (string, error) {
+	c, err := m.parseAndVerify(token)
+	if err != nil {
+		return "", err
+	}
+	if c.TokenType != "refresh" {
+		return "", errors.New("not a refresh token")
+	}
+	return c.Sub, nil
+}
+
+func (m *JWTManager) parseAndVerify(token string) (*jwtClaims, error) {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
-		return "", "", false, errors.New("malformed jwt")
+		return nil, errors.New("malformed jwt")
 	}
 	signingInput := parts[0] + "." + parts[1]
 	mac := hmac.New(sha256.New, m.secret)
@@ -190,18 +224,18 @@ func (m *JWTManager) Verify(token string) (userID, username string, isAdmin bool
 	expectedSig := mac.Sum(nil)
 	gotSig, err := base64.RawURLEncoding.DecodeString(parts[2])
 	if err != nil || subtle.ConstantTimeCompare(expectedSig, gotSig) != 1 {
-		return "", "", false, errors.New("invalid jwt signature")
+		return nil, errors.New("invalid jwt signature")
 	}
 	rawClaims, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return "", "", false, fmt.Errorf("decode jwt claims: %w", err)
+		return nil, fmt.Errorf("decode jwt claims: %w", err)
 	}
 	var c jwtClaims
 	if err := json.Unmarshal(rawClaims, &c); err != nil {
-		return "", "", false, fmt.Errorf("unmarshal jwt claims: %w", err)
+		return nil, fmt.Errorf("unmarshal jwt claims: %w", err)
 	}
 	if time.Now().UTC().Unix() > c.Exp {
-		return "", "", false, errors.New("jwt expired")
+		return nil, errors.New("jwt expired")
 	}
-	return c.Sub, c.Username, c.IsPlatformAdmin, nil
+	return &c, nil
 }

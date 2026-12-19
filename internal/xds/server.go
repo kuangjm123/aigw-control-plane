@@ -136,6 +136,7 @@ func (s *Server) Reload(ctx context.Context) error {
 	}
 
 	s.mu.RLock()
+	trustPolicy := s.trustPolicy
 	type nodeReq struct {
 		nodeID   string
 		peerIDs  []string
@@ -143,27 +144,43 @@ func (s *Server) Reload(ctx context.Context) error {
 	}
 	nodes := make(map[string]nodeReq)
 	for _, st := range s.streams {
-		if st.nodeID != "" {
-			nodes[st.nodeID] = nodeReq{
-				nodeID:   st.nodeID,
-				peerIDs:  st.peerIDs,
-				verified: st.verified,
+		st.mu.Lock()
+		nid := st.nodeID
+		pids := st.peerIDs
+		ver := st.verified
+		st.mu.Unlock()
+		if nid != "" {
+			nodes[nid] = nodeReq{
+				nodeID:   nid,
+				peerIDs:  pids,
+				verified: ver,
 			}
 		}
 	}
 	s.mu.RUnlock()
 
 	compiled := make(map[string]*compiler.NodeSnapshot, len(nodes))
+	// Deduplicate snapshot compilation across nodes that share an identical
+	// NodeGrant fingerprint (avoids O(N) redundant secret decryption & proto marshaling).
+	sharedByGrant := make(map[string]*compiler.NodeSnapshot)
 	for nodeID, req := range nodes {
-		grant, _, err := resolveNodeGrantWithPolicy(s.requireMTLS, s.trustPolicy, req.peerIDs, req.verified, nodeID, bundle.NodeGrants)
+		grant, _, err := resolveNodeGrantWithPolicy(s.requireMTLS, trustPolicy, req.peerIDs, req.verified, nodeID, bundle.NodeGrants)
 		if err != nil {
 			log.Printf("xds: node %q authorization revoked during reload: %v", nodeID, err)
+			continue
+		}
+		gKey := grantFingerprint(grant)
+		if cached, ok := sharedByGrant[gKey]; ok {
+			cp := *cached
+			cp.NodeID = nodeID
+			compiled[nodeID] = &cp
 			continue
 		}
 		snap, err := s.compiler.CompileForNode(nodeID, grant, bundle)
 		if err != nil {
 			return fmt.Errorf("compile snapshot for node %q: %w", nodeID, err)
 		}
+		sharedByGrant[gKey] = snap
 		compiled[nodeID] = snap
 	}
 	s.metrics.CompileCount.Add(1)
@@ -372,7 +389,7 @@ func (s *Server) handleRequest(
 		ws.rejectedVersion = ""
 		s.metrics.ACKTotal.Add(1)
 		st.mu.Unlock()
-		s.persistSyncStatus(ctx, st, true)
+		go s.persistSyncStatus(context.Background(), st, true)
 		return nil
 	}
 	// Initial subscription or SetResourceNames update.
@@ -406,13 +423,18 @@ func (s *Server) ensureNodeSnapshot(ctx context.Context, st *activeStream, nodeI
 		s.mu.Unlock()
 	}
 
-	grant, peerID, err := resolveNodeGrantWithPolicy(s.requireMTLS, s.trustPolicy, st.peerIDs, st.verified, nodeID, bundle.NodeGrants)
+	s.mu.RLock()
+	trustPolicy := s.trustPolicy
+	s.mu.RUnlock()
+	grant, peerID, err := resolveNodeGrantWithPolicy(s.requireMTLS, trustPolicy, st.peerIDs, st.verified, nodeID, bundle.NodeGrants)
 	if err != nil {
 		return err
 	}
+	st.mu.Lock()
 	st.nodeID = nodeID
 	st.nodeCluster = nodeCluster
 	st.peerIdentity = peerID
+	st.mu.Unlock()
 
 	if snap == nil {
 		snap, err = s.compiler.CompileForNode(nodeID, grant, bundle)
@@ -557,4 +579,12 @@ func (s *Server) persistSyncStatus(ctx context.Context, st *activeStream, connec
 	st.mu.Unlock()
 
 	_ = s.store.UpsertNodeSyncStatus(ctx, syncSt)
+}
+
+func grantFingerprint(g *domain.NodeGrant) string {
+	if g == nil {
+		return "__global__"
+	}
+	return fmt.Sprintf("id=%s|teams=%v|clusters=%v|routes=%v|lsec=%v",
+		g.GrantID, g.AllowedTeams, g.AllowedClusters, g.RouteConfigNames, g.ListenerSecrets)
 }

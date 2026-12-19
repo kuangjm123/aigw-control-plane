@@ -73,11 +73,11 @@ func (v *Validator) ValidateTeamMember(ctx context.Context, m domain.TeamMember)
 
 func (v *Validator) ValidateVirtualKey(ctx context.Context, vk domain.VirtualKey) error {
 	pb := &aigwv1.VirtualKeyConfig{
-		Name:   "vk/" + vk.KeyID,
-		KeyId:  vk.KeyID,
-		TeamId: vk.TeamID,
+		Name:     "vk/" + vk.KeyID,
+		KeyId:    vk.KeyID,
+		TeamId:   vk.TeamID,
 		MemberId: vk.MemberID,
-		Status: parseStatus(vk.Status),
+		Status:   parseStatus(vk.Status),
 		Verifier: &aigwv1.VirtualKeyVerifier{
 			Algorithm:  aigwv1.VirtualKeyVerifier_ALGORITHM_HMAC_SHA256,
 			Version:    vk.VerifierVersion,
@@ -237,6 +237,7 @@ func (v *Validator) ValidateProviderPool(ctx context.Context, p domain.ProviderP
 	if err := aigwv1.ValidateProviderPool(pb); err != nil {
 		return err
 	}
+	var poolOwnerTeam string
 	for _, t := range p.Targets {
 		if _, err := v.store.GetCluster(ctx, t.Cluster); err != nil {
 			return fmt.Errorf("target %q: cluster %q not found: %w", t.Name, t.Cluster, err)
@@ -247,6 +248,13 @@ func (v *Validator) ValidateProviderPool(ctx context.Context, p domain.ProviderP
 		}
 		if sec.Kind != domain.SecretKindGeneric {
 			return fmt.Errorf("target %q: credential_secret %q must have kind GENERIC", t.Name, t.CredentialSecret)
+		}
+		if sec.OwnerTeamID != "" {
+			if poolOwnerTeam == "" {
+				poolOwnerTeam = sec.OwnerTeamID
+			} else if poolOwnerTeam != sec.OwnerTeamID {
+				return fmt.Errorf("target %q: cannot mix secrets from different teams (%q vs %q)", t.Name, poolOwnerTeam, sec.OwnerTeamID)
+			}
 		}
 	}
 	return nil
