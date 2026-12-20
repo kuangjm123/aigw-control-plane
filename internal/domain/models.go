@@ -53,7 +53,9 @@ type TeamMember struct {
 }
 
 // VirtualKey represents a downstream client credential (maps to VirtualKeyConfig).
-// Plaintext Secret is never persisted; Token is populated once on create/rotate.
+// Plaintext Secret is never persisted; Token is populated once on create/rotate,
+// while TokenKeyID/TokenNonce/TokenCiphertext hold an optional AES-256-GCM
+// encrypted copy for strict owner self-reveal in the control plane only.
 type VirtualKey struct {
 	KeyID              string     `json:"key_id"`
 	DisplayName        string     `json:"display_name,omitempty"`
@@ -64,6 +66,10 @@ type VirtualKey struct {
 	VerifierVersion    uint32     `json:"verifier_version"`
 	VerifierSecretName string     `json:"verifier_secret_name"`
 	VerifierDigest     []byte     `json:"-"` // Never serialized to API responses
+	TokenKeyID         string     `json:"-"` // AES-256-GCM master key ID (never serialized)
+	TokenNonce         []byte     `json:"-"` // AES-256-GCM nonce (never serialized)
+	TokenCiphertext    []byte     `json:"-"` // AES-256-GCM ciphertext (never serialized)
+	HasTokenVault      bool       `json:"has_token_vault,omitempty"`
 	AllowedModels      []string   `json:"allowed_models"`
 	AllowedRoutes      []string   `json:"allowed_routes"`
 	RateLimitPolicy    string     `json:"rate_limit_policy,omitempty"`

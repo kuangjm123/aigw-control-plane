@@ -29,6 +29,8 @@ type Config struct {
 		HTTPAddress           string `yaml:"http_address"`
 		UsageAddress          string `yaml:"usage_address"`
 		BillingAddress        string `yaml:"billing_address"`
+		DataPlaneURL          string `yaml:"data_plane_url"`
+		ChatDemoZip           string `yaml:"chat_demo_zip"`
 		SweepInterval         string `yaml:"sweep_interval"`
 		CompileDebounce       string `yaml:"compile_debounce"`
 		ReconcilePollInterval string `yaml:"reconcile_poll_interval"`
@@ -145,6 +147,14 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.Server.BillingAddress == "" {
 		c.Server.BillingAddress = "0.0.0.0:18012"
+	}
+	if envDP := strings.TrimSpace(os.Getenv("AIGW_DATA_PLANE_URL")); envDP != "" {
+		c.Server.DataPlaneURL = envDP
+	} else if c.Server.DataPlaneURL == "" {
+		c.Server.DataPlaneURL = "http://127.0.0.1:10080"
+	}
+	if envZip := strings.TrimSpace(os.Getenv("AIGW_CHAT_DEMO_ZIP")); envZip != "" {
+		c.Server.ChatDemoZip = envZip
 	}
 	if c.Server.SweepInterval == "" {
 		c.Server.SweepInterval = "10s"

@@ -9,8 +9,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"aigw-control-plane/internal/domain"
+	"aigw-control-plane/internal/providerprobe"
 	"aigw-control-plane/internal/store"
 )
 
@@ -29,21 +31,29 @@ type ProviderView struct {
 	SecretName    string   `json:"secret_name"`
 	SecretVersion int      `json:"secret_version"`
 	SecretSHA256  string   `json:"secret_sha256,omitempty"`
-	Models        []string `json:"models"`
-	IsDefault     bool     `json:"is_default"`
-	CanEdit       bool     `json:"can_edit"`
-	TeamBasePath  string   `json:"team_base_path,omitempty"`
+	Models           []string                   `json:"models"`
+	LiveModels       []providerprobe.ModelEntry `json:"live_models,omitempty"`
+	RetrievalCount   int                        `json:"retrieval_count,omitempty"`
+	ModelsFetchedAt  *time.Time                 `json:"models_fetched_at,omitempty"`
+	ModelsFetchError string                     `json:"models_fetch_error,omitempty"`
+	DroppedModels    []string                   `json:"dropped_models,omitempty"`
+	IsDefault        bool                       `json:"is_default"`
+	CanEdit          bool                       `json:"can_edit"`
+	TeamBasePath     string                     `json:"team_base_path,omitempty"`
 }
 
 type upsertProviderRequest struct {
-	ID                 string   `json:"id"`
-	ProviderType       string   `json:"provider_type"`
-	BaseURL            string   `json:"base_url"`
-	APIStyle           string   `json:"api_style"`
-	APIKey             string   `json:"api_key,omitempty"`
-	ExistingSecretName string   `json:"existing_secret_name,omitempty"`
-	Models             []string `json:"models"`
-	SetDefault         bool     `json:"set_default"`
+	ID                 string            `json:"id"`
+	ProviderType       string            `json:"provider_type"`
+	BaseURL            string            `json:"base_url"`
+	APIStyle           string            `json:"api_style"`
+	ModelsURL          string            `json:"models_url,omitempty"`
+	APIKey             string            `json:"api_key,omitempty"`
+	ExistingSecretName string            `json:"existing_secret_name,omitempty"`
+	Headers            map[string]string `json:"headers,omitempty"`
+	InsecureTLS        bool              `json:"insecure_tls,omitempty"`
+	Models             []string          `json:"models"`
+	SetDefault         bool              `json:"set_default"`
 }
 
 func (s *Server) ensureDefaultVKHMACSecret(ctx context.Context, actor string) (string, error) {
@@ -193,6 +203,28 @@ func (s *Server) handleListProviders(w http.ResponseWriter, r *http.Request) {
 			TeamBasePath:  teamBasePath,
 		})
 	}
+
+	if s.prober != nil {
+		if tasks := s.buildBackgroundFetchTasks(ctx, out); len(tasks) > 0 {
+			if r.URL.Query().Get("wait") == "1" {
+				s.prober.FetchNewSync(ctx, providerprobe.SaveFetchTimeout, tasks)
+			} else {
+				s.prober.FetchNewBehind(tasks)
+			}
+		}
+		for i := range out {
+			if snap, ok := s.prober.Cache().Get(out[i].PoolName); ok {
+				out[i].LiveModels = snap.Models
+				out[i].RetrievalCount = snap.Retrieval
+				if !snap.FetchedAt.IsZero() {
+					ts := snap.FetchedAt
+					out[i].ModelsFetchedAt = &ts
+				}
+				out[i].ModelsFetchError = snap.LastError
+			}
+		}
+	}
+
 	writeJSON(w, http.StatusOK, out)
 }
 
@@ -261,6 +293,16 @@ func (s *Server) upsertProvider(w http.ResponseWriter, r *http.Request, ownerTea
 		defaultSecretName = "sds/team-" + ownerTeamID + "-" + req.ID
 	}
 
+	existingPool, existingPoolErr := s.opts.Store.GetProviderPool(ctx, poolName)
+	wasNew := existingPoolErr != nil || existingPool == nil || len(existingPool.Targets) == 0
+	keyChanged := strings.TrimSpace(req.APIKey) != ""
+	baseChanged := false
+	if !wasNew {
+		if oldCl, err := s.opts.Store.GetCluster(ctx, existingPool.Targets[0].Cluster); err == nil && oldCl != nil {
+			baseChanged = oldCl.AIBaseURL != req.BaseURL || oldCl.AIAPIStyle != req.APIStyle
+		}
+	}
+
 	secretName := strings.TrimSpace(req.ExistingSecretName)
 	if secretName != "" {
 		existing, err := s.opts.Store.GetSecret(ctx, secretName)
@@ -276,7 +318,7 @@ func (s *Server) upsertProvider(w http.ResponseWriter, r *http.Request, ownerTea
 			writeErr(w, http.StatusUnprocessableEntity, "validation_error", "credential secret must have kind GENERIC")
 			return
 		}
-	} else if existingPool, err := s.opts.Store.GetProviderPool(ctx, poolName); err == nil && len(existingPool.Targets) > 0 {
+	} else if !wasNew {
 		secretName = existingPool.Targets[0].CredentialSecret
 		if sec, sErr := s.opts.Store.GetSecret(ctx, secretName); sErr == nil && sec.OwnerTeamID != ownerTeamID {
 			writeErr(w, http.StatusForbidden, "forbidden", "existing pool secret belongs to another owner")
@@ -398,6 +440,72 @@ func (s *Server) upsertProvider(w http.ResponseWriter, r *http.Request, ownerTea
 		return
 	}
 
+	// Flow 3: Post-save short-timeout (8s) synchronous auto-fetch on create or
+	// key/base change. Errors never fail or block the save response.
+	var (
+		liveModels       []providerprobe.ModelEntry
+		retrievalCount   int
+		modelsFetchedAt  *time.Time
+		modelsFetchError string
+		droppedModels    []string
+	)
+	if s.prober != nil {
+		if wasNew || keyChanged || baseChanged {
+			plainKey := providerprobe.FirstKey(req.APIKey)
+			if plainKey == "" {
+				if dec, _, _, dErr := s.decryptOwnedSecret(ctx, ownerTeamID, secretName); dErr == nil {
+					plainKey = providerprobe.FirstKey(dec)
+				}
+			}
+			fetchCtx, fetchCancel := context.WithTimeout(ctx, providerprobe.SaveFetchTimeout)
+			listRes, fetchErr := s.prober.ListModels(fetchCtx, providerprobe.Draft{
+				ID:           req.ID,
+				ProviderType: cl.AIProvider,
+				BaseURL:      cl.AIBaseURL,
+				APIStyle:     cl.AIAPIStyle,
+				ModelsURL:    strings.TrimSpace(req.ModelsURL),
+				APIKey:       plainKey,
+				Headers:      req.Headers,
+				InsecureTLS:  req.InsecureTLS,
+			})
+			fetchCancel()
+			if fetchErr != nil {
+				s.prober.Cache().RecordFailure(poolName, fetchErr)
+				modelsFetchError = fetchErr.Error()
+			} else {
+				before, snap := s.prober.Cache().SaveLiveSides(poolName, listRes)
+				liveModels = snap.Models
+				retrievalCount = snap.Retrieval
+				if !snap.FetchedAt.IsZero() {
+					ts := snap.FetchedAt
+					modelsFetchedAt = &ts
+				}
+				hadEmpty := len(cleanModels) == 0
+				updatedModels, dropped := providerprobe.DropGonePicks(before, snap.Models, cleanModels)
+				droppedModels = dropped
+				if len(updatedModels) == 0 && len(snap.Models) > 0 {
+					for _, m := range snap.Models {
+						updatedModels = append(updatedModels, m.ID)
+					}
+				}
+				if len(dropped) > 0 || (hadEmpty && len(updatedModels) > 0) {
+					cleanModels = updatedModels
+					if def, mErr := s.mergeProviderIntoRoutes(ctx, ownerTeamID, req.ID, poolName, cleanModels, req.SetDefault, actor); mErr == nil {
+						isDefault = def
+					}
+				}
+			}
+		} else if snap, ok := s.prober.Cache().Get(poolName); ok {
+			liveModels = snap.Models
+			retrievalCount = snap.Retrieval
+			if !snap.FetchedAt.IsZero() {
+				ts := snap.FetchedAt
+				modelsFetchedAt = &ts
+			}
+			modelsFetchError = snap.LastError
+		}
+	}
+
 	s.recordAudit(r, ownerTeamID, "provider.upsert", "provider", poolName, "SUCCESS")
 	scope := "PLATFORM"
 	var teamBasePath string
@@ -406,21 +514,26 @@ func (s *Server) upsertProvider(w http.ResponseWriter, r *http.Request, ownerTea
 		teamBasePath = "/teams/" + ownerTeamID + "/v1"
 	}
 	writeJSON(w, http.StatusOK, ProviderView{
-		ID:            req.ID,
-		Scope:         scope,
-		OwnerTeamID:   ownerTeamID,
-		ProviderType:  cl.AIProvider,
-		BaseURL:       cl.AIBaseURL,
-		APIStyle:      cl.AIAPIStyle,
-		ClusterName:   clName,
-		PoolName:      poolName,
-		SecretName:    secretName,
-		SecretVersion: savedSecret.ActiveVersion,
-		SecretSHA256:  savedSecret.PayloadSHA256,
-		Models:        cleanModels,
-		IsDefault:     isDefault,
-		CanEdit:       true,
-		TeamBasePath:  teamBasePath,
+		ID:               req.ID,
+		Scope:            scope,
+		OwnerTeamID:      ownerTeamID,
+		ProviderType:     cl.AIProvider,
+		BaseURL:          cl.AIBaseURL,
+		APIStyle:         cl.AIAPIStyle,
+		ClusterName:      clName,
+		PoolName:         poolName,
+		SecretName:       secretName,
+		SecretVersion:    savedSecret.ActiveVersion,
+		SecretSHA256:     savedSecret.PayloadSHA256,
+		Models:           cleanModels,
+		LiveModels:       liveModels,
+		RetrievalCount:   retrievalCount,
+		ModelsFetchedAt:  modelsFetchedAt,
+		ModelsFetchError: modelsFetchError,
+		DroppedModels:    droppedModels,
+		IsDefault:        isDefault,
+		CanEdit:          true,
+		TeamBasePath:     teamBasePath,
 	})
 }
 
@@ -672,6 +785,9 @@ func (s *Server) deleteProvider(w http.ResponseWriter, r *http.Request, ownerTea
 		if err := s.opts.Validator.CheckDeleteSecret(ctx, secName); err == nil {
 			_ = s.opts.Store.DeleteSecret(ctx, secName, actor)
 		}
+	}
+	if s.prober != nil {
+		s.prober.Cache().Delete(poolName)
 	}
 	s.recordAudit(r, ownerTeamID, "provider.delete", "provider", poolName, "SUCCESS")
 	w.WriteHeader(http.StatusNoContent)

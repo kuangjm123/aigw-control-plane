@@ -24,6 +24,7 @@ import (
 	"aigw-control-plane/internal/crypto"
 	"aigw-control-plane/internal/domain"
 	"aigw-control-plane/internal/gitops"
+	"aigw-control-plane/internal/providerprobe"
 	"aigw-control-plane/internal/store"
 	"aigw-control-plane/internal/validator"
 	"aigw-control-plane/internal/xds"
@@ -41,6 +42,7 @@ type Options struct {
 	OIDC              auth.OIDCProvider
 	GitOps            *gitops.Engine
 	UIHandler         http.Handler
+	ChatHandler       http.Handler
 	DB                *sql.DB // optional; checked in /readyz when non-nil
 	AdminToken        string
 	AllowInsecureDev  bool
@@ -51,15 +53,17 @@ type Options struct {
 
 // Server serves REST management endpoints and operational probes.
 type Server struct {
-	opts Options
-	mux  *http.ServeMux
+	opts   Options
+	mux    *http.ServeMux
+	prober *providerprobe.Prober
 }
 
 // NewServer constructs and wires all Admin API routes.
 func NewServer(opts Options) *Server {
 	s := &Server{
-		opts: opts,
-		mux:  http.NewServeMux(),
+		opts:   opts,
+		mux:    http.NewServeMux(),
+		prober: providerprobe.NewProber(opts.Validator.BaseURLPolicy()),
 	}
 	s.registerRoutes()
 	return s
@@ -87,9 +91,13 @@ func (s *Server) registerRoutes() {
 
 	s.mux.HandleFunc("GET /api/v1/teams/{team_id}/virtual-keys", s.auth(s.handleListVirtualKeys))
 	s.mux.HandleFunc("POST /api/v1/teams/{team_id}/virtual-keys", s.auth(s.handleCreateVirtualKey))
+	s.mux.HandleFunc("POST /api/v1/teams/{team_id}/virtual-keys/batch-issue", s.auth(s.handleBatchIssueVirtualKeys))
 	s.mux.HandleFunc("PATCH /api/v1/teams/{team_id}/virtual-keys/{key_id}", s.auth(s.handlePatchVirtualKey))
 	s.mux.HandleFunc("POST /api/v1/teams/{team_id}/virtual-keys/{key_id}/rotate", s.auth(s.handleRotateVirtualKey))
 	s.mux.HandleFunc("DELETE /api/v1/teams/{team_id}/virtual-keys/{key_id}", s.auth(s.handleDeleteVirtualKey))
+
+	s.mux.HandleFunc("GET /api/v1/me/virtual-keys", s.auth(s.handleListMyVirtualKeys))
+	s.mux.HandleFunc("POST /api/v1/me/virtual-keys/{key_id}/reveal", s.auth(s.handleRevealMyVirtualKey))
 
 	s.mux.HandleFunc("GET /api/v1/secrets", s.auth(s.handleListSecrets))
 	s.mux.HandleFunc("POST /api/v1/secrets", s.auth(s.handlePutSecret))
@@ -101,8 +109,14 @@ func (s *Server) registerRoutes() {
 
 	s.mux.HandleFunc("GET /api/v1/providers", s.auth(s.handleListProviders))
 	s.mux.HandleFunc("POST /api/v1/providers", s.auth(s.handleUpsertPlatformProvider))
+	s.mux.HandleFunc("POST /api/v1/providers/list", s.auth(s.handleListPlatformProviderModels))
+	s.mux.HandleFunc("POST /api/v1/providers/detect", s.auth(s.handleDetectPlatformProvider))
+	s.mux.HandleFunc("POST /api/v1/providers/{id}/refresh", s.auth(s.handleRefreshPlatformProvider))
 	s.mux.HandleFunc("DELETE /api/v1/providers/{id}", s.auth(s.handleDeletePlatformProvider))
 	s.mux.HandleFunc("POST /api/v1/teams/{team_id}/providers", s.auth(s.handleUpsertTeamProvider))
+	s.mux.HandleFunc("POST /api/v1/teams/{team_id}/providers/list", s.auth(s.handleListTeamProviderModels))
+	s.mux.HandleFunc("POST /api/v1/teams/{team_id}/providers/detect", s.auth(s.handleDetectTeamProvider))
+	s.mux.HandleFunc("POST /api/v1/teams/{team_id}/providers/{id}/refresh", s.auth(s.handleRefreshTeamProvider))
 	s.mux.HandleFunc("DELETE /api/v1/teams/{team_id}/providers/{id}", s.auth(s.handleDeleteTeamProvider))
 
 	s.mux.HandleFunc("GET /api/v1/clusters", s.auth(s.handleListClusters))
@@ -164,6 +178,18 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/gitops/plan", s.auth(s.handleGitOpsPlan))
 	s.mux.HandleFunc("POST /api/v1/gitops/apply", s.auth(s.handleGitOpsApply))
 	s.mux.HandleFunc("GET /api/v1/gitops/export", s.auth(s.handleGitOpsExport))
+
+	// Embedded AI Web Chat (/deepseek-chat/ and /chat redirect).
+	// API calls under /deepseek-chat/ authenticate directly with issued VirtualKeys (vk_...).
+	if s.opts.ChatHandler != nil {
+		s.mux.Handle("/deepseek-chat", s.opts.ChatHandler)
+		s.mux.Handle("/deepseek-chat/", s.opts.ChatHandler)
+		redirectChat := func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "/deepseek-chat/", http.StatusMovedPermanently)
+		}
+		s.mux.HandleFunc("GET /chat", redirectChat)
+		s.mux.HandleFunc("GET /chat/", redirectChat)
+	}
 
 	// Embedded Web Console (C4)
 	if s.opts.UIHandler != nil {
@@ -572,6 +598,10 @@ func (s *Server) handleCreateVirtualKey(w http.ResponseWriter, r *http.Request) 
 		QuotaPolicy:        req.QuotaPolicy,
 		Token:              rawToken,
 	}
+	if err := s.sealVirtualKeyToken(&vk, rawToken); err != nil {
+		writeErr(w, http.StatusInternalServerError, "token_seal_failed", err.Error())
+		return
+	}
 	if err := s.opts.Validator.ValidateVirtualKey(r.Context(), vk); err != nil {
 		writeErr(w, http.StatusUnprocessableEntity, "validation_error", err.Error())
 		return
@@ -681,6 +711,10 @@ func (s *Server) handleRotateVirtualKey(w http.ResponseWriter, r *http.Request) 
 	vk.VerifierVersion++
 	vk.VerifierDigest = crypto.ComputeVirtualKeyDigest(hmacKey, rawToken)
 	vk.Token = rawToken
+	if err := s.sealVirtualKeyToken(vk, rawToken); err != nil {
+		writeErr(w, http.StatusInternalServerError, "token_seal_failed", err.Error())
+		return
+	}
 	saved, err := s.opts.Store.UpsertVirtualKey(r.Context(), *vk, actorName(r))
 	if err != nil {
 		writeStoreErr(w, err)

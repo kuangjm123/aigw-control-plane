@@ -27,6 +27,7 @@ import (
 	"aigw-control-plane/internal/adminapi"
 	"aigw-control-plane/internal/auth"
 	"aigw-control-plane/internal/ca"
+	"aigw-control-plane/internal/chatpage"
 	"aigw-control-plane/internal/compiler"
 	"aigw-control-plane/internal/config"
 	"aigw-control-plane/internal/crd"
@@ -249,6 +250,17 @@ func main() {
 			oidcProv = p
 		}
 		seedBootstrapAdmin(ctx, cfgStore)
+		chatHandler := chatpage.New(chatpage.Options{
+			DataPlaneURL: cfg.Server.DataPlaneURL,
+			ChatDemoZip:  cfg.Server.ChatDemoZip,
+			TeamResolver: func(ctx context.Context, keyID string) (string, bool) {
+				vk, err := cfgStore.GetVirtualKey(ctx, keyID)
+				if err != nil || vk == nil || strings.TrimSpace(vk.TeamID) == "" {
+					return "", false
+				}
+				return strings.TrimSpace(vk.TeamID), true
+			},
+		})
 		apiSrv := adminapi.NewServer(adminapi.Options{
 			Store:             cfgStore,
 			Ledger:            ledgerStore,
@@ -260,6 +272,7 @@ func main() {
 			OIDC:              oidcProv,
 			GitOps:            gitops.NewEngine(cfgStore, val),
 			UIHandler:         web.Handler(),
+			ChatHandler:       chatHandler,
 			DB:                db,
 			AdminToken:        adminToken,
 			AllowInsecureDev:  cfg.Auth.AllowInsecureDev,
@@ -287,8 +300,8 @@ func main() {
 	if db != nil {
 		mode = "postgres"
 	}
-	log.Printf("aigw-control-plane started: instance=%s mode=%s k8s_mode=%v components=%v ads=%s usage=%s billing=%s http=%s",
-		cfg.InstanceID, mode, cfg.IsKubernetesMode(), cfg.Components, cfg.Server.ADSAddress, cfg.Server.UsageAddress, cfg.Server.BillingAddress, cfg.Server.HTTPAddress)
+	log.Printf("aigw-control-plane started: instance=%s mode=%s k8s_mode=%v components=%v ads=%s usage=%s billing=%s http=%s chat=/deepseek-chat/ dataplane=%s",
+		cfg.InstanceID, mode, cfg.IsKubernetesMode(), cfg.Components, cfg.Server.ADSAddress, cfg.Server.UsageAddress, cfg.Server.BillingAddress, cfg.Server.HTTPAddress, cfg.Server.DataPlaneURL)
 
 	<-ctx.Done()
 	if httpSrv != nil {

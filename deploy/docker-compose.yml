@@ -58,6 +58,7 @@ services:
       AIGW_ALLOWED_SERVICE_ACCOUNTS: "docker/*"
       AIGW_POSTGRES_DSN: ${AIGW_POSTGRES_DSN:-postgres://aigw:aigw_dev_pass@postgres:5432/aigw_cp?sslmode=disable}
       AIGW_MASTER_KEY: ${AIGW_MASTER_KEY:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}
+      AIGW_DATA_PLANE_URL: ${AIGW_DATA_PLANE_URL:-http://govoy:10080}
     volumes:
       - ../configs/control-plane.yaml:/etc/aigw/control-plane.yaml:ro
       - ca_data:/var/lib/aigw/ca

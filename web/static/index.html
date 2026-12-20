@@ -82,10 +82,27 @@
     button.btn.sec:hover { background: #475569; }
     button.btn.danger { background: var(--err); color: #fff; }
     button.btn.sm { padding: 5px 10px; font-size: 12px; }
+    button.btn:disabled { opacity: 0.55; cursor: not-allowed; }
     .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
     .preset-pills { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
     .pill { background: #0f172a; border: 1px solid var(--border); color: var(--muted); padding: 6px 12px; border-radius: 99px; font-size: 12px; cursor: pointer; }
     .pill.active, .pill:hover { border-color: var(--accent); color: var(--accent); }
+
+    /* Provider Model Picker & Protocol Detect */
+    .probe-box { background: #0f172a; border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; margin: 10px 0 12px; }
+    .probe-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; font-size: 12px; color: var(--muted); }
+    .model-chips { display: flex; flex-wrap: wrap; gap: 6px; max-height: 220px; overflow-y: auto; padding: 2px 0; }
+    .model-chip { background: var(--surface); border: 1px solid var(--border); color: var(--muted); padding: 4px 10px; border-radius: 99px; font-size: 12px; cursor: pointer; transition: all 0.12s; font-family: ui-monospace, SFMono-Regular, monospace; }
+    .model-chip:hover { border-color: var(--accent); color: var(--text); }
+    .model-chip.picked { background: rgba(56,189,248,0.16); border-color: var(--accent); color: #e0f2fe; font-weight: 600; }
+    .detect-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 8px; border-bottom: 1px solid rgba(51,65,85,0.5); font-size: 12px; }
+    .detect-row:last-child { border-bottom: none; }
+    .detect-matrix { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 8px; }
+    .detect-matrix th, .detect-matrix td { padding: 6px 8px; border-bottom: 1px solid rgba(51,65,85,0.5); }
+    .detect-cell-ok { color: var(--ok); font-weight: 600; }
+    .detect-cell-err { color: var(--err); cursor: help; }
+    details.adv-probe { margin: 4px 0 10px; font-size: 12px; color: var(--muted); }
+    details.adv-probe summary { cursor: pointer; user-select: none; margin-bottom: 8px; color: var(--accent); }
 
     .provider-checks { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 12px; }
     .prov-check { display: inline-flex; align-items: center; gap: 6px; background: #0f172a; border: 1px solid var(--border); padding: 6px 10px; border-radius: 6px; font-size: 12px; cursor: pointer; }
@@ -94,6 +111,19 @@
     .connect-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 0; border-bottom: 1px solid rgba(51,65,85,0.5); font-size: 13px; }
     .connect-row:last-child { border-bottom: none; }
     pre { background: #0b1120; padding: 12px; border-radius: 6px; overflow-x: auto; font-size: 12px; border: 1px solid var(--border); margin: 0; }
+    main.wide-mode { max-width: none; }
+    .webchat-bar { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+    .webchat-iframe { width: 100%; height: calc(100vh - 150px); min-height: 600px; border: 1px solid var(--border); border-radius: 10px; background: #0b1120; display: block; }
+    .myvk-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 14px; }
+    .myvk-card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+    .myvk-card.disabled { opacity: 0.7; }
+    .myvk-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
+    .myvk-title { font-size: 15px; font-weight: 600; color: var(--text); }
+    .myvk-sub { font-size: 12px; color: var(--muted); margin-top: 3px; }
+    .myvk-kv { background: #0f172a; border: 1px solid var(--border); border-radius: 8px; padding: 9px 11px; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; }
+    .myvk-kv code { word-break: break-all; background: transparent; padding: 0; }
+    .myvk-models { display: flex; flex-wrap: wrap; gap: 5px; }
+    .batch-panel { border-color: rgba(56,189,248,0.4); background: linear-gradient(180deg, rgba(56,189,248,0.06) 0%, var(--card) 55%); }
   </style>
 </head>
 <body>
@@ -139,6 +169,8 @@
       <nav id="sideNav">
         <div class="nav-group">工作台</div>
         <button data-tab="overview" class="active" onclick="showTab('overview', this)">概览与接入指引</button>
+        <button data-tab="mykeys" onclick="showTab('mykeys', this)">我的虚拟密钥</button>
+        <button data-tab="webchat" onclick="showTab('webchat', this)">AI 网页版对话</button>
         <button data-tab="playground" onclick="showTab('playground', this)">AI Playground 调试</button>
         <button data-tab="providers" data-role="team_admin" onclick="showTab('providers', this)">模型提供方 &amp; 密钥</button>
         <button data-tab="teams" data-role="team_or_admin" onclick="showTab('teams', this)">团队 &amp; VirtualKey</button>
@@ -206,6 +238,14 @@
               <span><strong>模型列表端点：</strong><code id="ovModelsURL">-</code></span>
               <span class="badge ok">支持客户端一键获取可用模型</span>
             </div>
+            <div class="connect-row">
+              <span><strong>内嵌 AI 网页版对话（使用下发的 VirtualKey）：</strong><code>/deepseek-chat/</code></span>
+              <span style="display:flex;gap:6px;align-items:center">
+                <button class="btn sec sm" onclick="showTab('mykeys', document.querySelector('#sideNav button[data-tab=&quot;mykeys&quot;]'))">查看我的虚拟密钥</button>
+                <button class="btn sm" onclick="openWebChatTab()">打开网页版对话</button>
+                <a class="btn sec sm" href="/deepseek-chat/" target="_blank" rel="noopener" style="text-decoration:none;display:inline-flex;align-items:center">新窗口打开</a>
+              </span>
+            </div>
           </div>
         </div>
 
@@ -215,6 +255,27 @@
             <thead><tr><th>提供方 ID</th><th>归属范围</th><th>Base URL</th><th>已配置模型</th><th>密钥状态</th></tr></thead>
             <tbody id="tblOverviewProviders"></tbody>
           </table>
+        </div>
+      </section>
+
+      <!-- TAB: My VirtualKeys (Personal Key Vault for every logged-in member) -->
+      <section id="tab-mykeys" class="hidden">
+        <div class="cards">
+          <div class="card"><div class="label">我的可用虚拟密钥</div><div class="val" id="myvkActiveCount">0</div></div>
+          <div class="card"><div class="label">已加入团队</div><div class="val" id="myvkTeamCount">0</div></div>
+          <div class="card"><div class="label">可调用模型数</div><div class="val" id="myvkModelCount">0</div></div>
+        </div>
+        <div class="panel">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px">
+            <h3 style="margin:0">我的专属虚拟密钥（仅本人可解密查看与使用）</h3>
+            <div style="display:flex;gap:8px;align-items:center">
+              <button class="btn sec sm" onclick="loadMyVirtualKeys()">刷新我的密钥</button>
+            </div>
+          </div>
+          <p class="hint">
+            团队管理员一键下发或你本人签发的个人专属 VirtualKey 均会集中展示在此。真实上游提供方密钥由网关 AES-256-GCM 加密托管且永不暴露；你只需复制自己的 <code>vk_...</code> 密钥，或点击「在 AI 网页版打开」即可立即开始对话。
+          </p>
+          <div id="myvkList" class="myvk-grid"></div>
         </div>
       </section>
 
@@ -265,17 +326,76 @@
               <select id="provExistingSecret"><option value="">自动创建/使用默认密钥</option></select>
             </div>
             <div class="form-item" style="grid-column: span 2;">
-              <label>支持模型列表（逗号分隔，用于自动路由与 /v1/models 展示）</label>
-              <input id="provModels" value="deepseek-chat, deepseek-reasoner" placeholder="deepseek-chat, deepseek-reasoner" />
+              <label>支持模型列表（逗号或换行分隔，支持上方自动拉取勾选或留空保存后自动拉取）</label>
+              <input id="provModels" value="deepseek-chat, deepseek-reasoner" placeholder="deepseek-chat, deepseek-reasoner" oninput="onProvModelsInput()" />
             </div>
           </div>
+
+          <details class="adv-probe">
+            <summary>高级探测选项（自定义 Models URL / 指定探测模型 / TLS）</summary>
+            <div class="form-grid" style="margin-bottom:4px">
+              <div class="form-item">
+                <label>自定义 Models URL（留空则按协议自动推导）</label>
+                <input id="provModelsURL" placeholder="如 https://proxy.example.com/api/v1/models" />
+              </div>
+              <div class="form-item">
+                <label>单次探测模型（留空自动从已选或列表挑选）</label>
+                <input id="provDetectModel" placeholder="如 gpt-4o-mini / deepseek-chat" />
+              </div>
+              <div class="form-item" style="justify-content:flex-end">
+                <label style="display:flex;align-items:center;gap:6px;cursor:pointer;color:var(--text)">
+                  <input type="checkbox" id="provInsecureTLS" /> 探测时跳过自签名 TLS 校验
+                </label>
+              </div>
+            </div>
+          </details>
+
+          <div class="row" style="margin-bottom:10px">
+            <button id="btnFetchModels" class="btn sec sm" type="button" onclick="fetchProviderModels()">拉取模型列表</button>
+            <button id="btnDetectAPIs" class="btn sec sm" type="button" onclick="detectProviderAPIs(false)">探测协议可用性</button>
+            <button id="btnDetectMatrix" class="btn sec sm" type="button" onclick="detectProviderAPIs(true)">逐模型探测矩阵</button>
+            <span id="provProbeHint" style="font-size:12px;color:var(--muted)">保存前即可无副作用拉取 /models 或发送最小推理请求验证真可用性</span>
+          </div>
+
+          <div id="provModelPicker" class="probe-box hidden">
+            <div class="probe-head">
+              <div>
+                <strong style="color:var(--text)">供应商可用模型</strong>
+                <span id="provModelStats" style="margin-left:8px"></span>
+                <span id="provRetrievalHint" style="margin-left:8px;color:var(--accent)"></span>
+              </div>
+              <div class="row" style="margin:0;gap:6px">
+                <button id="btnPickAllModels" class="btn sec sm" type="button" onclick="pickAllFetchedModels()">全选</button>
+                <button class="btn sec sm" type="button" onclick="pickNoneFetchedModels()">清空</button>
+              </div>
+            </div>
+            <div id="provModelSearchWrap" class="hidden" style="margin-bottom:8px">
+              <input id="provModelSearch" style="width:100%" placeholder="搜索模型 ID 或名称..." oninput="renderFetchedModelChips()" />
+            </div>
+            <div id="provModelChips" class="model-chips"></div>
+            <div id="provModelMoreWrap" class="hidden" style="margin-top:8px">
+              <button id="btnShowMoreModels" class="btn sec sm" type="button" onclick="showMoreFetchedModels()">展开更多</button>
+            </div>
+          </div>
+
+          <div id="provDetectBox" class="probe-box hidden">
+            <div class="probe-head">
+              <strong style="color:var(--text)">协议与模型真可用性探测结果</strong>
+              <div class="row" style="margin:0;gap:6px">
+                <button id="btnApplyDetect" class="btn sm hidden" type="button" onclick="applyDetectedAPIs()">采纳探测结果</button>
+                <button class="btn sec sm" type="button" onclick="document.getElementById('provDetectBox').classList.add('hidden')">收起</button>
+              </div>
+            </div>
+            <div id="provDetectContent"></div>
+          </div>
+
           <div class="row" style="justify-content:space-between">
             <label style="font-size:13px;display:flex;align-items:center;gap:6px;cursor:pointer">
               <input type="checkbox" id="provSetDefault" checked /> 设为全局默认兜底提供方
             </label>
             <div class="row" style="margin:0">
               <button class="btn sec" type="button" onclick="resetProviderForm()">重置表单</button>
-              <button class="btn" type="button" onclick="saveProvider()">保存并下发到数据面</button>
+              <button id="btnSaveProvider" class="btn" type="button" onclick="saveProvider()">保存并下发到数据面</button>
             </div>
           </div>
         </div>
@@ -313,8 +433,54 @@
           <table><thead><tr><th>Member ID</th><th>绑定 User ID</th><th>角色</th><th>状态</th></tr></thead><tbody id="tblMembers"></tbody></table>
         </div>
 
+        <div id="vkBatchPanel" class="panel batch-panel hidden">
+          <h3>一键为所有团队成员下发个人专属 VirtualKey（基于托管真密钥）</h3>
+          <p class="hint">
+            选择已配置真实上游 API Key 的模型提供方后，系统会为当前团队下<strong>每一位启用成员</strong>独立签发独属个人的 <code>vk_...</code> 虚拟密钥，并安全加密托管供成员本人在「我的虚拟密钥」页面直接查看与一键使用（成员始终无法看到上游真密钥）。
+          </p>
+          <div class="form-grid">
+            <div class="form-item">
+              <label>目标团队</label>
+              <select id="batchTeam" onchange="onBatchTeamChange()"></select>
+            </div>
+            <div class="form-item">
+              <label>当前启用成员数</label>
+              <div style="padding:8px 10px;background:#0f172a;border:1px solid var(--border);border-radius:6px;font-size:13px">
+                <strong id="batchActiveCount">0</strong> 名成员将收到个人专属密钥
+              </div>
+            </div>
+            <div class="form-item">
+              <label>密钥备注前缀（可选，默认使用提供方名称）</label>
+              <input id="batchPrefix" placeholder="例如 deepseek 或 研发团队默认" oninput="this.dataset.userEdited='1'" />
+            </div>
+            <div class="form-item">
+              <label>允许调用的模型（自动按所选提供方同步，可微调）</label>
+              <input id="batchModels" value="*" placeholder="自动同步所选提供方模型，或 *" />
+            </div>
+          </div>
+          <div style="font-size:12px;color:var(--muted);margin-bottom:4px">勾选要基于哪些托管真密钥的模型提供方下发：</div>
+          <div id="batchProviderChecks" class="provider-checks"></div>
+          <div class="row" style="justify-content:space-between;margin-top:8px">
+            <label style="font-size:12px;color:var(--muted);display:inline-flex;align-items:center;gap:6px;cursor:pointer">
+              <input type="checkbox" id="batchSkipExisting" checked /> 跳过已有同名或同权限启用密钥的成员（新增成员后再次点击可增量补发）
+            </label>
+            <button class="btn" id="btnBatchIssue" onclick="batchIssueVKs()">一键为所有团队成员下发专属 VirtualKey</button>
+          </div>
+          <div id="batchResultBox" class="connect-box hidden" style="margin-top:12px;margin-bottom:0">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+              <strong id="batchResultSummary" style="color:var(--ok)">批量下发完成</strong>
+              <button class="btn sec sm" onclick="document.getElementById('batchResultBox').classList.add('hidden')">关闭</button>
+            </div>
+            <p class="hint" style="margin-bottom:8px">所有成员使用各自账号登录控制台后，均可直接在左侧 <strong>「我的虚拟密钥」</strong> 页面查看、复制并一键用于 AI 网页版对话。</p>
+            <table>
+              <thead><tr><th>成员 (Member ID)</th><th>结果</th><th>Key ID</th><th>名称</th><th>完整密钥（可即时分发）</th></tr></thead>
+              <tbody id="tblBatchResult"></tbody>
+            </table>
+          </div>
+        </div>
+
         <div class="panel">
-          <h3>签发 VirtualKey（下游客户端凭据）</h3>
+          <h3>单人签发 / 管理 VirtualKey</h3>
           <div id="vkCreateBar">
             <div class="form-grid">
               <div class="form-item">
@@ -358,6 +524,13 @@
               <span><strong>推荐模型 ID：</strong><code id="vkOnceModel">-</code></span>
               <button class="btn sec sm" onclick="copyText(document.getElementById('vkOnceModel').textContent, '模型 ID')">复制模型</button>
             </div>
+            <div class="connect-row">
+              <span><strong>直接体验：</strong>使用刚刚签发的 VirtualKey 在控制面内嵌 AI 网页版发起多轮对话（经数据面鉴权、限流与计费）</span>
+              <span style="display:flex;gap:6px;align-items:center">
+                <button class="btn sm" onclick="openWebChatWithIssuedVK(false)">在控制台打开 AI 网页版</button>
+                <button class="btn sec sm" onclick="openWebChatWithIssuedVK(true)">新窗口打开</button>
+              </span>
+            </div>
             <div style="margin-top:10px">
               <div style="font-size:12px;color:var(--muted);margin-bottom:4px">快速测试命令：</div>
               <pre id="vkOnceCurl"></pre>
@@ -369,6 +542,20 @@
             <tbody id="tblVKs"></tbody>
           </table>
         </div>
+      </section>
+
+      <!-- TAB: Embedded AI Web Chat -->
+      <section id="tab-webchat" class="hidden">
+        <div class="webchat-bar">
+          <div style="font-size:13px;color:var(--muted)">
+            <strong style="color:var(--text)">内嵌 AI 网页版对话</strong> · 全部请求携带你签发的 <code>VirtualKey (vk_...)</code> 经由数据面转发，受模型权限、限流与计费策略约束。
+          </div>
+          <div style="display:flex;gap:8px;align-items:center">
+            <button class="btn sec sm" onclick="reloadWebChatFrame()">重新加载</button>
+            <a class="btn sm" href="/deepseek-chat/" target="_blank" rel="noopener" style="text-decoration:none;display:inline-flex;align-items:center">全屏独立窗口打开</a>
+          </div>
+        </div>
+        <iframe id="webchatFrame" class="webchat-iframe" title="AI Web Chat"></iframe>
       </section>
 
       <!-- TAB: AI Playground -->
@@ -627,6 +814,9 @@
     function logout() {
       token = '';
       me = null;
+      cachedMyVKs = [];
+      Object.keys(revealedMyVKTokens).forEach(k => delete revealedMyVKTokens[k]);
+      lastIssuedVK = { token: '', team: '', model: '' };
       localStorage.removeItem('aigw_token');
       localStorage.removeItem('aigw_refresh_token');
       document.getElementById('appShell').classList.add('hidden');
@@ -682,6 +872,7 @@
       document.querySelectorAll('[data-role="audit"]').forEach(el => el.classList.toggle('hidden', !f.canReadAudit));
 
       document.getElementById('teamAdminBox').classList.toggle('hidden', !f.canManageMembers);
+      document.getElementById('vkBatchPanel').classList.toggle('hidden', !f.canManageMembers);
       document.getElementById('teamCreateRow').classList.toggle('hidden', !f.isAdmin);
       document.getElementById('vkCreateBar').classList.toggle('hidden', !f.canWriteVK);
     }
@@ -691,6 +882,55 @@
       document.getElementById('tab-' + id).classList.remove('hidden');
       document.querySelectorAll('#sideNav button').forEach(b => b.classList.remove('active'));
       if (btn) btn.classList.add('active');
+      const mainEl = document.querySelector('main');
+      if (mainEl) mainEl.classList.toggle('wide-mode', id === 'webchat');
+      if (id === 'webchat') {
+        const frame = document.getElementById('webchatFrame');
+        if (frame && !frame.getAttribute('src')) {
+          frame.setAttribute('src', '/deepseek-chat/');
+        }
+      } else if (id === 'mykeys') {
+        loadMyVirtualKeys();
+      }
+    }
+
+    function openWebChatTab() {
+      const btn = document.querySelector('#sideNav button[data-tab="webchat"]');
+      showTab('webchat', btn);
+    }
+
+    function reloadWebChatFrame() {
+      const frame = document.getElementById('webchatFrame');
+      if (frame) frame.setAttribute('src', '/deepseek-chat/?t=' + Date.now());
+    }
+
+    let lastIssuedVK = { token: '', team: '', model: '' };
+    function openWebChatWithIssuedVK(newWindow) {
+      if (!lastIssuedVK.token) {
+        showToast('请先签发一个 VirtualKey', 'err');
+        return;
+      }
+      try {
+        localStorage.setItem('aigw:chat-vk', lastIssuedVK.token);
+        localStorage.setItem('chat-demo:api-key', lastIssuedVK.token);
+        if (lastIssuedVK.team) {
+          localStorage.setItem('aigw:chat-team', lastIssuedVK.team);
+          document.cookie = 'aigw_chat_team=' + encodeURIComponent(lastIssuedVK.team) + '; path=/deepseek-chat; SameSite=Lax';
+        } else {
+          localStorage.removeItem('aigw:chat-team');
+          document.cookie = 'aigw_chat_team=; path=/deepseek-chat; max-age=0; SameSite=Lax';
+        }
+        if (lastIssuedVK.model) {
+          document.cookie = 'aigw_chat_model=' + encodeURIComponent(lastIssuedVK.model) + '; path=/deepseek-chat; SameSite=Lax';
+        }
+      } catch (e) {}
+      if (newWindow) {
+        window.open('/deepseek-chat/', '_blank', 'noopener');
+        return;
+      }
+      openWebChatTab();
+      reloadWebChatFrame();
+      showToast('已将该 VirtualKey 注入 AI 网页版');
     }
 
     async function refreshAll() {
@@ -718,18 +958,28 @@
       renderVKProviderChoices();
 
       const teamOpts = cachedTeams.map(t => `<option value="${esc(t.team_id)}">${esc(t.team_id)} (${esc(t.display_name)})</option>`).join('');
+      const prevSelTeam = document.getElementById('selTeam').value;
+      const prevVKTeam = document.getElementById('vkTeam').value;
+      const prevBatchTeam = document.getElementById('batchTeam').value;
       document.getElementById('selTeam').innerHTML = teamOpts;
       document.getElementById('vkTeam').innerHTML = teamOpts;
 
       const adminTeams = cachedTeams.filter(t => f.isAdmin || ['ROLE_OWNER','ROLE_ADMIN'].includes((me.team_roles||{})[t.team_id]));
+      document.getElementById('batchTeam').innerHTML = adminTeams.map(t => `<option value="${esc(t.team_id)}">${esc(t.team_id)} (${esc(t.display_name)})</option>`).join('');
+      if (prevSelTeam && cachedTeams.some(t => t.team_id === prevSelTeam)) document.getElementById('selTeam').value = prevSelTeam;
+      if (prevVKTeam && cachedTeams.some(t => t.team_id === prevVKTeam)) document.getElementById('vkTeam').value = prevVKTeam;
+      if (prevBatchTeam && adminTeams.some(t => t.team_id === prevBatchTeam)) document.getElementById('batchTeam').value = prevBatchTeam;
+
       const provScopeOpts = (f.isAdmin ? '<option value="">平台共享 (超管，全团队可用)</option>' : '') +
         adminTeams.map(t => `<option value="${esc(t.team_id)}">团队专属: ${esc(t.team_id)} (仅本团队可用)</option>`).join('');
       document.getElementById('provScope').innerHTML = provScopeOpts;
       document.getElementById('secTeam').innerHTML = (f.isAdmin ? '<option value="">平台全局密钥</option>' : '') +
         adminTeams.map(t => `<option value="${esc(t.team_id)}">团队专属: ${esc(t.team_id)}</option>`).join('');
 
+      await loadMyVirtualKeys();
       if (f.canManageMembers) {
         await onProviderScopeChange();
+        if (adminTeams.length > 0) await onBatchTeamChange();
       }
       if (cachedTeams.length > 0) {
         await onSelectTeam();
@@ -812,13 +1062,327 @@
         const scopeBadge = pv.scope === 'TEAM' ? `<span class="badge info">团队: ${esc(pv.owner_team_id)}</span>` : '<span class="badge warn">平台共享</span>';
         const defBadge = pv.is_default ? '<span class="badge ok">默认</span>' : '';
         const mods = (pv.models || []).map(m => `<code>${esc(m)}</code>`).join(' ') || '<span style="color:var(--muted)">-</span>';
+        let liveBadge = '';
+        if (pv.live_models && pv.live_models.length > 0) {
+          liveBadge = `<div><span class="badge ok" style="margin-top:4px">在线目录 ${pv.live_models.length} 个</span></div>`;
+        } else if (pv.models_fetch_error) {
+          liveBadge = `<div><span class="badge err" style="margin-top:4px" title="${esc(pv.models_fetch_error)}">自动拉取失败</span></div>`;
+        }
         const secInfo = `<code>${esc(pv.secret_name)}</code> v${pv.secret_version} (${esc((pv.secret_sha256||'').slice(0,8))}...)`;
         const actions = pv.can_edit
-          ? `<button class="btn sec sm" onclick="editProvider('${esc(pv.pool_name)}')">编辑/轮换密钥</button> <button class="btn danger sm" onclick="deleteProvider('${esc(pv.id)}','${esc(pv.owner_team_id||'')}')">删除</button>`
+          ? `<button class="btn sec sm" onclick="refreshProviderModels('${esc(pv.id)}','${esc(pv.owner_team_id||'')}',this)">刷新模型</button> <button class="btn sec sm" onclick="editProvider('${esc(pv.pool_name)}')">编辑/轮换密钥</button> <button class="btn danger sm" onclick="deleteProvider('${esc(pv.id)}','${esc(pv.owner_team_id||'')}')">删除</button>`
           : '<span style="color:var(--muted);font-size:12px">只读（超管托管）</span>';
-        return `<tr><td><strong>${esc(pv.id)}</strong> ${defBadge}</td><td>${scopeBadge}</td><td><code>${esc(pv.base_url)}</code></td><td>${mods}</td><td>${secInfo}</td><td>${actions}</td></tr>`;
+        return `<tr><td><strong>${esc(pv.id)}</strong> ${defBadge}</td><td>${scopeBadge}</td><td><code>${esc(pv.base_url)}</code></td><td>${mods}${liveBadge}</td><td>${secInfo}</td><td>${actions}</td></tr>`;
       });
       document.getElementById('tblProviders').innerHTML = rows.join('') || '<tr><td colspan="6" style="color:var(--muted)">暂无提供方</td></tr>';
+    }
+
+    // --- Provider Draft Model Picker & Availability Probing (Flows 1-3) ---
+    let fetchedModels = [];       // [{id, name}]
+    let fetchedRetrieval = 0;
+    let fetchedShowLimit = 120;
+    let lastDetectResult = null;
+
+    function splitModelInput(raw) {
+      const out = [];
+      String(raw || '').split(/[,\n\r]+/).forEach(part => {
+        const s = part.trim();
+        if (s && !out.includes(s)) out.push(s);
+      });
+      return out;
+    }
+
+    function splitFirstKey(raw) {
+      const parts = String(raw || '').split(/[,\n\r]+/).map(s => s.trim()).filter(Boolean);
+      return parts.length > 0 ? parts[0] : '';
+    }
+
+    function buildProviderDraft() {
+      const scopeTeam = document.getElementById('provScope').value;
+      const style = document.getElementById('provStyle').value;
+      const baseURL = document.getElementById('provBaseURL').value.trim();
+      const modelsURL = document.getElementById('provModelsURL').value.trim();
+      const draft = {
+        id: document.getElementById('provID').value.trim(),
+        provider_type: document.getElementById('provID').value.trim(),
+        base_url: baseURL,
+        api_style: style,
+        models_url: modelsURL,
+        api_key: splitFirstKey(document.getElementById('provAPIKey').value),
+        existing_secret_name: document.getElementById('provExistingSecret').value,
+        insecure_tls: document.getElementById('provInsecureTLS').checked
+      };
+      return { scopeTeam, draft, picked: splitModelInput(document.getElementById('provModels').value) };
+    }
+
+    function hasDraftURL(d) {
+      return !!(d.base_url || d.models_url || d.chat_url || d.responses_url || d.anthropic_url || d.gemini_url || d.ollama_url);
+    }
+
+    function onProvModelsInput() {
+      if (fetchedModels.length > 0) renderFetchedModelChips();
+    }
+
+    function renderFetchedModelChips() {
+      const box = document.getElementById('provModelPicker');
+      if (!fetchedModels || fetchedModels.length === 0) {
+        box.classList.add('hidden');
+        return;
+      }
+      box.classList.remove('hidden');
+      const picked = splitModelInput(document.getElementById('provModels').value);
+      const pickedSet = new Set(picked);
+      const searchWrap = document.getElementById('provModelSearchWrap');
+      const searchEl = document.getElementById('provModelSearch');
+      searchWrap.classList.toggle('hidden', fetchedModels.length <= 24);
+      const q = (fetchedModels.length > 24 ? (searchEl.value || '').trim().toLowerCase() : '');
+
+      const filtered = q
+        ? fetchedModels.filter(m => m.id.toLowerCase().includes(q) || (m.name && m.name.toLowerCase().includes(q)))
+        : fetchedModels;
+
+      const pickedCount = fetchedModels.filter(m => pickedSet.has(m.id)).length;
+      document.getElementById('provModelStats').textContent = `已选 ${pickedCount} / 共 ${fetchedModels.length} 个`;
+      document.getElementById('provRetrievalHint').textContent = fetchedRetrieval > 0
+        ? `已自动过滤 ${fetchedRetrieval} 个 embedding/rerank 检索模型`
+        : '';
+      document.getElementById('btnPickAllModels').textContent = q ? '选中当前筛选' : '全选';
+
+      // Always render picked models; cap unpicked chips at fetchedShowLimit (default 120) when no search query.
+      const toRender = [];
+      let unpickedShown = 0;
+      let hiddenCount = 0;
+      for (const m of filtered) {
+        const isPicked = pickedSet.has(m.id);
+        if (isPicked || q || unpickedShown < fetchedShowLimit) {
+          toRender.push(m);
+          if (!isPicked) unpickedShown++;
+        } else {
+          hiddenCount++;
+        }
+      }
+
+      const chipsEl = document.getElementById('provModelChips');
+      chipsEl.innerHTML = toRender.map(m => {
+        const cls = pickedSet.has(m.id) ? 'model-chip picked' : 'model-chip';
+        const title = m.name ? `${m.id} (${m.name})` : m.id;
+        return `<button type="button" class="${cls}" title="${esc(title)}" data-mid="${esc(m.id)}" onclick="toggleFetchedModel(this.dataset.mid)">${esc(m.id)}</button>`;
+      }).join('') || '<span style="font-size:12px;color:var(--muted)">无匹配模型</span>';
+
+      const moreWrap = document.getElementById('provModelMoreWrap');
+      if (hiddenCount > 0) {
+        moreWrap.classList.remove('hidden');
+        document.getElementById('btnShowMoreModels').textContent = `展开其余 ${hiddenCount} 个模型`;
+      } else {
+        moreWrap.classList.add('hidden');
+      }
+    }
+
+    function toggleFetchedModel(id) {
+      const picked = splitModelInput(document.getElementById('provModels').value);
+      const idx = picked.indexOf(id);
+      if (idx >= 0) picked.splice(idx, 1);
+      else picked.push(id);
+      document.getElementById('provModels').value = picked.join(', ');
+      renderFetchedModelChips();
+    }
+
+    function pickAllFetchedModels() {
+      const q = (fetchedModels.length > 24 ? (document.getElementById('provModelSearch').value || '').trim().toLowerCase() : '');
+      const target = q
+        ? fetchedModels.filter(m => m.id.toLowerCase().includes(q) || (m.name && m.name.toLowerCase().includes(q)))
+        : fetchedModels;
+      const picked = splitModelInput(document.getElementById('provModels').value);
+      for (const m of target) {
+        if (!picked.includes(m.id)) picked.push(m.id);
+      }
+      document.getElementById('provModels').value = picked.join(', ');
+      renderFetchedModelChips();
+    }
+
+    function pickNoneFetchedModels() {
+      document.getElementById('provModels').value = '';
+      renderFetchedModelChips();
+    }
+
+    function showMoreFetchedModels() {
+      fetchedShowLimit = fetchedModels.length;
+      renderFetchedModelChips();
+    }
+
+    async function fetchProviderModels() {
+      const { scopeTeam, draft } = buildProviderDraft();
+      if (!hasDraftURL(draft)) {
+        showToast('请先填写上游 Base URL 或自定义 Models URL', 'err');
+        return;
+      }
+      const btn = document.getElementById('btnFetchModels');
+      const box = document.getElementById('provModelPicker');
+      const chips = document.getElementById('provModelChips');
+      btn.disabled = true;
+      btn.textContent = '拉取中...';
+      box.classList.remove('hidden');
+      document.getElementById('provModelStats').textContent = '正在请求供应商 /models...';
+      document.getElementById('provRetrievalHint').textContent = '';
+      document.getElementById('provModelSearchWrap').classList.add('hidden');
+      document.getElementById('provModelMoreWrap').classList.add('hidden');
+      chips.innerHTML = '<span style="font-size:12px;color:var(--muted)">正在向供应商拉取可用模型列表（最多 20s）...</span>';
+      try {
+        const path = scopeTeam ? `/api/v1/teams/${encodeURIComponent(scopeTeam)}/providers/list` : '/api/v1/providers/list';
+        const res = await api('POST', path, draft);
+        fetchedModels = (res && res.models) ? res.models : [];
+        fetchedRetrieval = (res && res.retrieval) ? res.retrieval : 0;
+        fetchedShowLimit = 120;
+        document.getElementById('provModelSearch').value = '';
+        if (fetchedModels.length === 0) {
+          document.getElementById('provModelStats').textContent = '0 个对话模型';
+          chips.innerHTML = '<span style="font-size:12px;color:var(--warn)">供应商未返回对话模型，请手动输入模型 ID 或检查 API Key / Base URL</span>';
+        } else {
+          renderFetchedModelChips();
+          showToast(`已拉取 ${fetchedModels.length} 个可用模型`);
+        }
+      } catch (e) {
+        fetchedModels = [];
+        document.getElementById('provModelStats').textContent = '拉取失败';
+        chips.innerHTML = `<span style="font-size:12px;color:var(--err)">拉取失败：${esc(e.message)}</span>`;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '拉取模型列表';
+      }
+    }
+
+    async function detectProviderAPIs(matrixMode) {
+      const { scopeTeam, draft, picked } = buildProviderDraft();
+      if (!hasDraftURL(draft)) {
+        showToast('请先填写上游 Base URL', 'err');
+        return;
+      }
+      if (matrixMode && picked.length === 0) {
+        showToast('逐模型探测需要先勾选或填写至少一个模型 ID', 'err');
+        return;
+      }
+      const btnA = document.getElementById('btnDetectAPIs');
+      const btnB = document.getElementById('btnDetectMatrix');
+      const box = document.getElementById('provDetectBox');
+      const content = document.getElementById('provDetectContent');
+      const applyBtn = document.getElementById('btnApplyDetect');
+      btnA.disabled = true;
+      btnB.disabled = true;
+      applyBtn.classList.add('hidden');
+      box.classList.remove('hidden');
+      content.innerHTML = `<span style="font-size:12px;color:var(--muted)">${matrixMode ? `正在对 ${Math.min(picked.length, 30)} 个模型执行多协议最小推理探测（并发 8，上限 2m）...` : '正在并发探测 Chat / Responses / Anthropic / Gemini 协议真可用性...'}</span>`;
+
+      const payload = Object.assign({}, draft);
+      if (matrixMode) {
+        payload.detect_models = picked.slice(0, 30);
+      } else {
+        const manualModel = document.getElementById('provDetectModel').value.trim();
+        if (manualModel) payload.model = manualModel;
+        else if (picked.length > 0) payload.picked = picked.slice(0, 30);
+      }
+
+      try {
+        const path = scopeTeam ? `/api/v1/teams/${encodeURIComponent(scopeTeam)}/providers/detect` : '/api/v1/providers/detect';
+        const res = await api('POST', path, payload);
+        lastDetectResult = res;
+        renderDetectResult(res, draft);
+      } catch (e) {
+        lastDetectResult = null;
+        content.innerHTML = `<span style="font-size:12px;color:var(--err)">探测失败：${esc(e.message)}</span>`;
+      } finally {
+        btnA.disabled = false;
+        btnB.disabled = false;
+      }
+    }
+
+    function renderDetectResult(res, draft) {
+      const content = document.getElementById('provDetectContent');
+      const applyBtn = document.getElementById('btnApplyDetect');
+      const results = (res && res.results) ? res.results : [];
+      const anyOK = results.some(r => r.ok);
+      applyBtn.classList.toggle('hidden', !anyOK);
+
+      let html = results.map(r => {
+        const badge = r.ok
+          ? `<span class="badge ok">✓ 可用 · ${r.ms}ms</span>`
+          : `<span class="badge err">✗ 不可用${r.status ? ' (' + r.status + ')' : ''}</span>`;
+        const effBase = r.v1 || r.base || '-';
+        const v1Tag = r.v1 ? ' <span class="badge info">已自动补 /v1</span>' : '';
+        const errLine = !r.ok && r.error ? `<div style="color:var(--err);font-size:11px;margin-top:2px">${esc(r.error)}</div>` : '';
+        return `<div class="detect-row">
+          <div>
+            <strong>${esc(r.protocol.toUpperCase())}</strong> <code>${esc(effBase)}</code>${v1Tag}
+            ${r.model ? `<span style="color:var(--muted);margin-left:6px">模型: <code>${esc(r.model)}</code></span>` : ''}
+            ${errLine}
+          </div>
+          <div>${badge}</div>
+        </div>`;
+      }).join('');
+
+      if (!anyOK && !draft.api_key && !draft.existing_secret_name) {
+        html += `<div style="margin-top:8px;font-size:12px;color:var(--warn)">提示：当前未输入 API Key 且未绑定已有密钥，请填入 API Key 后重新探测。</div>`;
+      }
+
+      if (res && res.models && res.models.length > 0) {
+        const protos = results.map(r => r.protocol);
+        const headCols = protos.map(p => `<th>${esc(p.toUpperCase())}</th>`).join('');
+        const bodyRows = res.models.map(mr => {
+          const cells = (mr.results || []).map(c => {
+            if (c.ok) return `<td class="detect-cell-ok" title="${esc(c.v1 || c.base)}">✓ ${c.ms}ms</td>`;
+            return `<td class="detect-cell-err" title="${esc(c.error || 'failed')}">✗ ${c.status || '-'}</td>`;
+          }).join('');
+          return `<tr><td><code>${esc(mr.model)}</code></td>${cells}</tr>`;
+        }).join('');
+        html += `<table class="detect-matrix"><thead><tr><th>模型 ID</th>${headCols}</tr></thead><tbody>${bodyRows}</tbody></table>`;
+      }
+
+      content.innerHTML = html || '<span style="font-size:12px;color:var(--muted)">无探测结果</span>';
+    }
+
+    function applyDetectedAPIs() {
+      if (!lastDetectResult || !lastDetectResult.results) return;
+      const okList = lastDetectResult.results.filter(r => r.ok);
+      if (okList.length === 0) return;
+      const curStyle = document.getElementById('provStyle').value;
+      const chosen = okList.find(r => r.api_style === curStyle) || okList[0];
+      if (chosen.api_style) {
+        document.getElementById('provStyle').value = chosen.api_style;
+      }
+      const nextBase = chosen.v1 || chosen.base;
+      if (nextBase) {
+        // Control-plane Cluster.AIBaseURL enforces origin-only (scheme://host[:port]);
+        // data plane appends protocol-specific paths automatically.
+        let originBase = nextBase;
+        try { originBase = new URL(nextBase).origin; } catch {}
+        document.getElementById('provBaseURL').value = originBase;
+      }
+      // In matrix mode, keep only models that passed at least one protocol if user had matrix results.
+      if (lastDetectResult.models && lastDetectResult.models.length > 0) {
+        const usable = lastDetectResult.models.filter(m => (m.results || []).some(r => r.ok)).map(m => m.model);
+        if (usable.length > 0) {
+          document.getElementById('provModels').value = usable.join(', ');
+          if (fetchedModels.length > 0) renderFetchedModelChips();
+        }
+      }
+      showToast(`已采纳探测结果：${chosen.protocol.toUpperCase()} (${nextBase})`);
+    }
+
+    async function refreshProviderModels(id, ownerTeam, btn) {
+      if (btn) { btn.disabled = true; btn.textContent = '刷新中...'; }
+      try {
+        const path = ownerTeam
+          ? `/api/v1/teams/${encodeURIComponent(ownerTeam)}/providers/${encodeURIComponent(id)}/refresh`
+          : `/api/v1/providers/${encodeURIComponent(id)}/refresh`;
+        const res = await api('POST', path, {});
+        const cnt = (res && res.models) ? res.models.length : 0;
+        const dropped = (res && res.dropped_models && res.dropped_models.length) ? `，已清理 ${res.dropped_models.length} 个下架模型` : '';
+        showToast(`${id} 已刷新：共 ${cnt} 个在线模型${dropped}`);
+        await refreshAll();
+      } catch (e) {
+        showToast('刷新失败：' + e.message, 'err');
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = '刷新模型'; }
+      }
     }
 
     function applyProviderPreset(preset, btn) {
@@ -860,6 +1424,14 @@
     function resetProviderForm() {
       document.getElementById('provAPIKey').value = '';
       document.getElementById('provExistingSecret').value = '';
+      document.getElementById('provModelsURL').value = '';
+      document.getElementById('provDetectModel').value = '';
+      document.getElementById('provInsecureTLS').checked = false;
+      fetchedModels = [];
+      fetchedRetrieval = 0;
+      lastDetectResult = null;
+      document.getElementById('provModelPicker').classList.add('hidden');
+      document.getElementById('provDetectBox').classList.add('hidden');
       applyProviderPreset('deepseek', document.querySelector('.preset-pills .pill'));
     }
 
@@ -885,29 +1457,61 @@
       document.getElementById('provModels').value = (pv.models || []).join(', ');
       document.getElementById('provExistingSecret').value = pv.secret_name || '';
       document.getElementById('provAPIKey').value = '';
+      document.getElementById('provModelsURL').value = '';
+      document.getElementById('provDetectModel').value = '';
       document.getElementById('provSetDefault').checked = !!pv.is_default;
-      showToast('已加载 ' + pv.id + ' 到上方表单，可修改模型或输入新密钥轮换');
+      document.getElementById('provDetectBox').classList.add('hidden');
+      if (pv.live_models && pv.live_models.length > 0) {
+        fetchedModels = pv.live_models;
+        fetchedRetrieval = pv.retrieval_count || 0;
+        fetchedShowLimit = 120;
+        renderFetchedModelChips();
+      } else {
+        fetchedModels = [];
+        document.getElementById('provModelPicker').classList.add('hidden');
+      }
+      showToast('已加载 ' + pv.id + ' 到上方表单，可拉取/探测或输入新密钥轮换');
     }
 
     async function saveProvider() {
+      const btn = document.getElementById('btnSaveProvider');
+      if (btn) { btn.disabled = true; btn.textContent = '保存并拉取模型中...'; }
       try {
         const scopeTeam = document.getElementById('provScope').value;
         const path = scopeTeam ? `/api/v1/teams/${encodeURIComponent(scopeTeam)}/providers` : '/api/v1/providers';
-        const models = document.getElementById('provModels').value.split(',').map(x => x.trim()).filter(Boolean);
-        await api('POST', path, {
+        const models = splitModelInput(document.getElementById('provModels').value);
+        const saved = await api('POST', path, {
           id: document.getElementById('provID').value.trim(),
           provider_type: document.getElementById('provID').value.trim(),
           base_url: document.getElementById('provBaseURL').value.trim(),
           api_style: document.getElementById('provStyle').value,
+          models_url: document.getElementById('provModelsURL').value.trim(),
           api_key: document.getElementById('provAPIKey').value.trim(),
           existing_secret_name: document.getElementById('provExistingSecret').value,
+          insecure_tls: document.getElementById('provInsecureTLS').checked,
           models: models,
           set_default: document.getElementById('provSetDefault').checked
         });
         document.getElementById('provAPIKey').value = '';
-        showToast('模型提供方已保存并下发至数据面');
+        if (saved && saved.live_models && saved.live_models.length > 0) {
+          fetchedModels = saved.live_models;
+          fetchedRetrieval = saved.retrieval_count || 0;
+          renderFetchedModelChips();
+          const droppedHint = (saved.dropped_models && saved.dropped_models.length > 0)
+            ? `，已清理 ${saved.dropped_models.length} 个下架模型`
+            : '';
+          showToast(`已保存并自动拉取到 ${saved.live_models.length} 个可用模型${droppedHint}`);
+        } else if (saved && saved.models_fetch_error) {
+          showToast(`已保存并下发（自动拉取未成功，后台将自动重试）`);
+        } else {
+          showToast('模型提供方已保存并下发至数据面');
+        }
         await refreshAll();
-      } catch (e) { showToast(e.message, 'err'); }
+      } catch (e) {
+        showToast(e.message, 'err');
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = '保存并下发到数据面'; }
+      }
     }
 
     async function deleteProvider(id, ownerTeam) {
@@ -1021,7 +1625,234 @@
         showToast('成员已保存');
         await onSelectTeam();
         await onVKTeamChange();
+        if (roleFlags().canManageMembers) await onBatchTeamChange();
       } catch (e) { showToast(e.message, 'err'); }
+    }
+
+    let cachedMyVKs = [];
+    const revealedMyVKTokens = {};
+
+    function fullDPBaseForPath(basePath) {
+      const p = basePath || '/v1';
+      try { return new URL(dataPlaneBase).origin + p; } catch { return dataPlaneBase; }
+    }
+
+    async function loadMyVirtualKeys() {
+      if (!me) return;
+      const list = await api('GET', '/api/v1/me/virtual-keys').catch(() => []);
+      cachedMyVKs = list || [];
+      const active = cachedMyVKs.filter(k => k.status === 'STATUS_ACTIVE');
+      const teamSet = new Set(cachedMyVKs.map(k => k.team_id));
+      const modelSet = new Set();
+      active.forEach(k => (k.effective_models && k.effective_models.length ? k.effective_models : (k.allowed_models || [])).forEach(m => modelSet.add(m)));
+      document.getElementById('myvkActiveCount').textContent = active.length;
+      document.getElementById('myvkTeamCount').textContent = teamSet.size;
+      document.getElementById('myvkModelCount').textContent = modelSet.has('*') ? '全部 (*)' : modelSet.size;
+
+      const wrap = document.getElementById('myvkList');
+      if (cachedMyVKs.length === 0) {
+        wrap.innerHTML = `<div style="grid-column:1/-1;padding:24px;text-align:center;color:var(--muted);border:1px dashed var(--border);border-radius:10px">
+          当前账号（<code>${esc(me.username || me.user_id)}</code>）名下暂无可用的个人虚拟密钥。<br/>
+          请联系团队管理员在 <strong>「团队 &amp; VirtualKey」</strong> 为团队成员一键下发，或如你已有权限可自行签发。
+        </div>`;
+        return;
+      }
+      wrap.innerHTML = cachedMyVKs.map(k => {
+        const isActive = k.status === 'STATUS_ACTIVE';
+        const revealed = revealedMyVKTokens[k.key_id] || '';
+        const baseURL = fullDPBaseForPath(k.base_url_path);
+        const models = (k.effective_models && k.effective_models.length) ? k.effective_models : (k.allowed_models || ['*']);
+        return `<div class="myvk-card ${isActive ? '' : 'disabled'}">
+          <div class="myvk-head">
+            <div>
+              <div class="myvk-title">${esc(k.display_name || k.key_id)}</div>
+              <div class="myvk-sub">团队: <strong>${esc(k.team_name || k.team_id)}</strong> (${esc(k.team_id)}) · 成员: <code>${esc(k.member_id)}</code> · <span class="badge info">${esc(k.role)}</span></div>
+            </div>
+            <span class="badge ${isActive ? 'ok' : 'warn'}">${isActive ? '可用' : '已禁用'}</span>
+          </div>
+          <div class="myvk-kv">
+            <span style="min-width:0;flex:1">
+              <div style="color:var(--muted);font-size:11px;margin-bottom:2px">个人虚拟密钥 (VirtualKey)</div>
+              <code id="myvk-tok-${esc(k.key_id)}">${esc(revealed || k.masked_token)}</code>
+            </span>
+            <span style="display:flex;gap:6px;flex-wrap:wrap">
+              ${isActive && k.has_token_vault ? `<button class="btn sec sm" onclick="toggleRevealMyVK('${esc(k.key_id)}')">${revealed ? '隐藏' : '查看明文'}</button>
+              <button class="btn sm" onclick="copyMyVKToken('${esc(k.key_id)}')">复制密钥</button>` :
+              (isActive && k.can_rotate ? `<button class="btn sec sm" onclick="rotateMyVK('${esc(k.team_id)}','${esc(k.key_id)}')">轮换以生成可查看密钥</button>` : `<span style="color:var(--muted);font-size:11px">${isActive ? '旧密钥未托管' : '已禁用'}</span>`)}
+            </span>
+          </div>
+          <div class="myvk-kv">
+            <span style="min-width:0;flex:1">
+              <div style="color:var(--muted);font-size:11px;margin-bottom:2px">API 接入地址 (Base URL)</div>
+              <code>${esc(baseURL)}</code>
+            </span>
+            <button class="btn sec sm" onclick="copyText('${esc(baseURL)}', 'API 地址')">复制地址</button>
+          </div>
+          <div>
+            <div style="color:var(--muted);font-size:11px;margin-bottom:5px">可用模型（路由: ${esc((k.allowed_routes||['*']).join(', '))}）</div>
+            <div class="myvk-models">${models.map(m => `<code>${esc(m)}</code>`).join('')}</div>
+          </div>
+          ${isActive ? `<div class="row" style="margin:2px 0 0">
+            ${k.has_token_vault ? `<button class="btn sm" onclick="useMyVKInWebChat('${esc(k.key_id)}', false)">在 AI 网页版打开</button>
+            <button class="btn sec sm" onclick="useMyVKInWebChat('${esc(k.key_id)}', true)">新窗口打开网页版</button>
+            <button class="btn sec sm" onclick="copyMyVKCurl('${esc(k.key_id)}')">复制 cURL</button>` : ''}
+            ${k.can_rotate ? `<button class="btn sec sm" onclick="rotateMyVK('${esc(k.team_id)}','${esc(k.key_id)}')">轮换密钥</button>` : ''}
+          </div>` : ''}
+        </div>`;
+      }).join('');
+    }
+
+    async function ensureRevealMyVK(keyID) {
+      if (revealedMyVKTokens[keyID]) return revealedMyVKTokens[keyID];
+      const res = await api('POST', `/api/v1/me/virtual-keys/${encodeURIComponent(keyID)}/reveal`);
+      revealedMyVKTokens[keyID] = res.token;
+      return res.token;
+    }
+
+    async function toggleRevealMyVK(keyID) {
+      try {
+        if (revealedMyVKTokens[keyID]) {
+          delete revealedMyVKTokens[keyID];
+          await loadMyVirtualKeys();
+          return;
+        }
+        await ensureRevealMyVK(keyID);
+        await loadMyVirtualKeys();
+      } catch (e) { showToast(e.message, 'err'); }
+    }
+
+    async function copyMyVKToken(keyID) {
+      try {
+        const tok = await ensureRevealMyVK(keyID);
+        await copyText(tok, '个人 VirtualKey');
+      } catch (e) { showToast(e.message, 'err'); }
+    }
+
+    async function copyMyVKCurl(keyID) {
+      try {
+        const k = cachedMyVKs.find(x => x.key_id === keyID);
+        const tok = await ensureRevealMyVK(keyID);
+        const base = fullDPBaseForPath(k ? k.base_url_path : '/v1');
+        const model = (k && k.recommended_model) || 'deepseek-chat';
+        const cmd = `curl ${base}/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer ${tok}" \\\n  -d '{"model":"${model}","messages":[{"role":"user","content":"你好"}]}'`;
+        await copyText(cmd, 'cURL 测试命令');
+      } catch (e) { showToast(e.message, 'err'); }
+    }
+
+    async function useMyVKInWebChat(keyID, newWindow) {
+      try {
+        const k = cachedMyVKs.find(x => x.key_id === keyID);
+        const tok = await ensureRevealMyVK(keyID);
+        lastIssuedVK = {
+          token: tok,
+          team: (k && k.base_url_path && k.base_url_path.startsWith('/teams/')) ? k.team_id : '',
+          model: (k && k.recommended_model) || ''
+        };
+        openWebChatWithIssuedVK(newWindow);
+      } catch (e) { showToast(e.message, 'err'); }
+    }
+
+    async function rotateMyVK(teamID, keyID) {
+      if (!confirm('轮换后旧密钥将立即失效，确认生成新密钥？')) return;
+      try {
+        const res = await api('POST', `/api/v1/teams/${encodeURIComponent(teamID)}/virtual-keys/${encodeURIComponent(keyID)}/rotate`);
+        revealedMyVKTokens[keyID] = res.token;
+        showToast('密钥已轮换并更新加密托管');
+        await loadMyVirtualKeys();
+      } catch (e) { showToast(e.message, 'err'); }
+    }
+
+    function renderBatchProviderChoices() {
+      const team = document.getElementById('batchTeam').value;
+      const visible = cachedProviders.filter(pv => pv.scope === 'PLATFORM' || pv.owner_team_id === team);
+      const wrap = document.getElementById('batchProviderChecks');
+      if (visible.length === 0) {
+        wrap.innerHTML = '<span style="color:var(--muted);font-size:12px">当前团队暂无可用提供方（请先在「模型提供方 & 密钥」添加真密钥，或直接下发全通配 * 密钥）</span>';
+        document.getElementById('batchModels').value = '*';
+        return;
+      }
+      wrap.innerHTML = visible.map((pv, idx) => {
+        const tag = pv.scope === 'TEAM' ? `[团队真密钥:${esc(pv.owner_team_id)}]` : '[平台共享真密钥]';
+        const mods = (pv.models || []).join(',');
+        return `<label class="prov-check"><input type="checkbox" data-pool="${esc(pv.pool_name)}" data-prov-id="${esc(pv.id)}" data-models="${esc(mods)}" onchange="syncBatchFromChecks()" ${idx===0?'checked':''}/> <span>${esc(pv.id)}</span> <span class="badge ${pv.scope==='TEAM'?'info':'warn'}">${tag}</span></label>`;
+      }).join('');
+      syncBatchFromChecks();
+    }
+
+    function syncBatchFromChecks() {
+      const pickedModels = [];
+      const pickedIDs = [];
+      document.querySelectorAll('#batchProviderChecks input[type="checkbox"][data-pool]').forEach(cb => {
+        if (cb.checked) {
+          const pid = cb.getAttribute('data-prov-id');
+          if (pid && !pickedIDs.includes(pid)) pickedIDs.push(pid);
+          const ms = (cb.getAttribute('data-models') || '').split(',').map(x => x.trim()).filter(Boolean);
+          ms.forEach(m => { if (!pickedModels.includes(m)) pickedModels.push(m); });
+        }
+      });
+      document.getElementById('batchModels').value = pickedModels.length > 0 ? pickedModels.join(', ') : '*';
+      const prefEl = document.getElementById('batchPrefix');
+      if (!prefEl.dataset.userEdited) {
+        prefEl.value = pickedIDs.join('+');
+      }
+    }
+
+    async function onBatchTeamChange() {
+      const team = document.getElementById('batchTeam').value;
+      if (!team) return;
+      renderBatchProviderChoices();
+      const mems = await api('GET', `/api/v1/teams/${encodeURIComponent(team)}/members`).catch(() => []);
+      const activeCnt = (mems || []).filter(m => m.status === 'STATUS_ACTIVE').length;
+      document.getElementById('batchActiveCount').textContent = activeCnt;
+    }
+
+    async function batchIssueVKs() {
+      const team = document.getElementById('batchTeam').value;
+      if (!team) return showToast('请先选择目标团队', 'err');
+      const pools = Array.from(document.querySelectorAll('#batchProviderChecks input[type="checkbox"][data-pool]:checked'))
+        .map(cb => cb.getAttribute('data-pool')).filter(Boolean);
+      const models = document.getElementById('batchModels').value.split(',').map(x => x.trim()).filter(Boolean);
+      const prefix = document.getElementById('batchPrefix').value.trim();
+      const skipExisting = document.getElementById('batchSkipExisting').checked;
+      const btn = document.getElementById('btnBatchIssue');
+      btn.disabled = true;
+      try {
+        const res = await api('POST', `/api/v1/teams/${encodeURIComponent(team)}/virtual-keys/batch-issue`, {
+          provider_pools: pools,
+          display_name_prefix: prefix,
+          allowed_models: models.length ? models : undefined,
+          skip_existing: skipExisting
+        });
+        document.getElementById('batchResultBox').classList.remove('hidden');
+        document.getElementById('batchResultSummary').textContent =
+          `批量下发完成：团队 ${team} 共 ${res.total_members} 名启用成员，本次新签发 ${(res.issued||[]).length} 个，跳过 ${(res.skipped||[]).length} 个`;
+        const rows = [];
+        (res.issued || []).forEach(v => {
+          rows.push(`<tr>
+            <td><strong>${esc(v.member_id)}</strong></td>
+            <td><span class="badge ok">新签发</span></td>
+            <td><code>${esc(v.key_id)}</code></td>
+            <td>${esc(v.display_name || '-')}</td>
+            <td><code style="word-break:break-all">${esc(v.token)}</code> <button class="btn sec sm" onclick="copyText('${esc(v.token)}','${esc(v.member_id)} 的密钥')">复制</button></td>
+          </tr>`);
+        });
+        (res.skipped || []).forEach(s => {
+          rows.push(`<tr>
+            <td>${esc(s.member_id)}</td>
+            <td><span class="badge warn">已跳过</span></td>
+            <td>${s.key_id ? `<code>${esc(s.key_id)}</code>` : '-'}</td>
+            <td colspan="2" style="color:var(--muted)">${esc(s.reason)}</td>
+          </tr>`);
+        });
+        document.getElementById('tblBatchResult').innerHTML = rows.join('') || '<tr><td colspan="5" style="color:var(--muted)">该团队暂无启用成员</td></tr>';
+        showToast(`成功为 ${(res.issued||[]).length} 名成员下发专属虚拟密钥`);
+        await loadTeamVKs(team);
+        await loadMyVirtualKeys();
+      } catch (e) {
+        showToast(e.message, 'err');
+      } finally {
+        btn.disabled = false;
+      }
     }
 
     async function createVK() {
@@ -1048,8 +1879,14 @@
         document.getElementById('vkOnceBaseURL').textContent = effectiveBase;
         document.getElementById('vkOnceModel').textContent = recModel;
         document.getElementById('vkOnceCurl').textContent = `curl ${effectiveBase}/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer ${res.token}" \\\n  -d '{"model":"${recModel}","messages":[{"role":"user","content":"你好"}]}'`;
+        lastIssuedVK = {
+          token: res.token,
+          team: checkedTeamPaths.length > 0 ? team : '',
+          model: recModel
+        };
         showToast('VirtualKey 签发成功');
         await loadTeamVKs(team);
+        await loadMyVirtualKeys();
       } catch (e) { showToast(e.message, 'err'); }
     }
 
@@ -1058,6 +1895,7 @@
         await api('PATCH', `/api/v1/teams/${encodeURIComponent(team)}/virtual-keys/${encodeURIComponent(id)}`, { status: cur === 'STATUS_ACTIVE' ? 'STATUS_DISABLED' : 'STATUS_ACTIVE' });
         showToast('已更新 VirtualKey 状态');
         await loadTeamVKs(team);
+        await loadMyVirtualKeys();
       } catch (e) { showToast(e.message, 'err'); }
     }
 
@@ -1067,6 +1905,7 @@
         await api('DELETE', `/api/v1/teams/${encodeURIComponent(team)}/virtual-keys/${encodeURIComponent(id)}`);
         showToast('已删除 VirtualKey');
         await loadTeamVKs(team);
+        await loadMyVirtualKeys();
       } catch (e) { showToast(e.message, 'err'); }
     }
 

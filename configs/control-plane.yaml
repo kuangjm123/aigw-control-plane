@@ -9,6 +9,7 @@ server:
   http_address: 0.0.0.0:18080
   usage_address: 0.0.0.0:18011
   billing_address: 0.0.0.0:18012
+  data_plane_url: http://127.0.0.1:10080 # 内嵌 AI 网页版 (/deepseek-chat/) 转发数据面的地址，可由 AIGW_DATA_PLANE_URL 覆盖
   sweep_interval: 10s
   compile_debounce: 150ms
   reconcile_poll_interval: 15s

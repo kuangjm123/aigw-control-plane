@@ -341,7 +341,11 @@ func (s *Store) ListVirtualKeys(_ context.Context, teamID string) ([]domain.Virt
 	for _, vk := range s.virtualKeys {
 		if teamID == "" || vk.TeamID == teamID {
 			cp := vk
+			cp.HasTokenVault = len(vk.TokenCiphertext) > 0
 			cp.VerifierDigest = nil
+			cp.TokenKeyID = ""
+			cp.TokenNonce = nil
+			cp.TokenCiphertext = nil
 			cp.Token = ""
 			out = append(out, cp)
 		}
@@ -359,6 +363,9 @@ func (s *Store) GetVirtualKey(_ context.Context, keyID string) (*domain.VirtualK
 	}
 	cp := vk
 	cp.VerifierDigest = append([]byte(nil), vk.VerifierDigest...)
+	cp.TokenNonce = append([]byte(nil), vk.TokenNonce...)
+	cp.TokenCiphertext = append([]byte(nil), vk.TokenCiphertext...)
+	cp.HasTokenVault = len(vk.TokenCiphertext) > 0
 	cp.Token = ""
 	return &cp, nil
 }
@@ -370,6 +377,11 @@ func (s *Store) UpsertVirtualKey(_ context.Context, vk domain.VirtualKey, actor 
 	if existing, ok := s.virtualKeys[vk.KeyID]; ok {
 		vk.CreatedAt = existing.CreatedAt
 		vk.Version = existing.Version + 1
+		if len(vk.TokenCiphertext) == 0 && len(existing.TokenCiphertext) > 0 && vk.VerifierVersion == existing.VerifierVersion {
+			vk.TokenKeyID = existing.TokenKeyID
+			vk.TokenNonce = append([]byte(nil), existing.TokenNonce...)
+			vk.TokenCiphertext = append([]byte(nil), existing.TokenCiphertext...)
+		}
 	} else {
 		vk.CreatedAt = now
 		vk.Version = 1
@@ -379,10 +391,16 @@ func (s *Store) UpsertVirtualKey(_ context.Context, vk domain.VirtualKey, actor 
 	stored := vk
 	stored.Token = ""
 	stored.VerifierDigest = append([]byte(nil), vk.VerifierDigest...)
+	stored.TokenNonce = append([]byte(nil), vk.TokenNonce...)
+	stored.TokenCiphertext = append([]byte(nil), vk.TokenCiphertext...)
+	stored.HasTokenVault = len(stored.TokenCiphertext) > 0
 	s.virtualKeys[vk.KeyID] = stored
 	s.bumpRevisionLocked(actor, "UI_API", "upsert virtual_key "+vk.KeyID)
 	out := stored
 	out.VerifierDigest = nil
+	out.TokenKeyID = ""
+	out.TokenNonce = nil
+	out.TokenCiphertext = nil
 	out.Token = plainToken
 	return &out, nil
 }

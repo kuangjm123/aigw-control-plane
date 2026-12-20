@@ -41,6 +41,14 @@ func New(st store.ConfigStore, policy Policy) *Validator {
 	return &Validator{store: st, policy: policy}
 }
 
+// BaseURLPolicy returns the configured upstream URL allowlist and SSRF policy.
+func (v *Validator) BaseURLPolicy() aigw.BaseURLPolicy {
+	if v == nil {
+		return aigw.BaseURLPolicy{}
+	}
+	return v.policy.BaseURL
+}
+
 func (v *Validator) ValidateTeam(t domain.Team) error {
 	if !resSegPattern.MatchString(t.TeamID) {
 		return fmt.Errorf("invalid team_id %q", t.TeamID)

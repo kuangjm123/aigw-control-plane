@@ -26,6 +26,9 @@ var initSchemaSQL string
 //go:embed migrations/002_auth_audit.sql
 var authAuditSchemaSQL string
 
+//go:embed migrations/003_vk_encrypted_token.sql
+var vkEncryptedTokenSchemaSQL string
+
 const notifyChannel = "aigw_config_changed"
 
 // Store implements store.ConfigStore on PostgreSQL.
@@ -44,7 +47,10 @@ func (s *Store) InitSchema(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, initSchemaSQL); err != nil {
 		return err
 	}
-	_, err := s.db.ExecContext(ctx, authAuditSchemaSQL)
+	if _, err := s.db.ExecContext(ctx, authAuditSchemaSQL); err != nil {
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, vkEncryptedTokenSchemaSQL)
 	return err
 }
 
@@ -496,7 +502,8 @@ func queryVirtualKeys(ctx context.Context, q queryable, teamID string, includeDi
 	)
 	query := `
 		SELECT key_id, display_name, team_id, member_id, status, verifier_algorithm, verifier_version,
-		       verifier_secret_name, verifier_digest, allowed_models, allowed_routes,
+		       verifier_secret_name, verifier_digest, COALESCE(token_key_id,''), token_nonce, token_ciphertext,
+		       allowed_models, allowed_routes,
 		       COALESCE(rate_limit_policy,''), COALESCE(quota_policy,''), expires_at, version, created_at, updated_at
 		FROM virtual_keys`
 	if teamID != "" {
@@ -511,17 +518,20 @@ func queryVirtualKeys(ctx context.Context, q queryable, teamID string, includeDi
 	var out []domain.VirtualKey
 	for rows.Next() {
 		var vk domain.VirtualKey
-		var digest []byte
+		var digest, tokNonce, tokCT []byte
+		var tokKeyID string
 		var exp sql.NullTime
 		var allowedModels, allowedRoutes pgTextArray
 		if err := rows.Scan(&vk.KeyID, &vk.DisplayName, &vk.TeamID, &vk.MemberID, &vk.Status,
 			&vk.VerifierAlgorithm, &vk.VerifierVersion, &vk.VerifierSecretName, &digest,
+			&tokKeyID, &tokNonce, &tokCT,
 			&allowedModels, &allowedRoutes, &vk.RateLimitPolicy, &vk.QuotaPolicy,
 			&exp, &vk.Version, &vk.CreatedAt, &vk.UpdatedAt); err != nil {
 			return nil, err
 		}
 		vk.AllowedModels = []string(allowedModels)
 		vk.AllowedRoutes = []string(allowedRoutes)
+		vk.HasTokenVault = len(tokCT) > 0
 		if includeDigest {
 			vk.VerifierDigest = digest
 		}
@@ -544,15 +554,18 @@ func (s *Store) GetVirtualKey(ctx context.Context, keyID string) (*domain.Virtua
 	var allowedModels, allowedRoutes pgTextArray
 	err := s.db.QueryRowContext(ctx, `
 		SELECT key_id, display_name, team_id, member_id, status, verifier_algorithm, verifier_version,
-		       verifier_secret_name, verifier_digest, allowed_models, allowed_routes,
+		       verifier_secret_name, verifier_digest, COALESCE(token_key_id,''), token_nonce, token_ciphertext,
+		       allowed_models, allowed_routes,
 		       COALESCE(rate_limit_policy,''), COALESCE(quota_policy,''), expires_at, version, created_at, updated_at
 		FROM virtual_keys WHERE key_id = $1
 	`, keyID).Scan(&vk.KeyID, &vk.DisplayName, &vk.TeamID, &vk.MemberID, &vk.Status,
 		&vk.VerifierAlgorithm, &vk.VerifierVersion, &vk.VerifierSecretName, &vk.VerifierDigest,
+		&vk.TokenKeyID, &vk.TokenNonce, &vk.TokenCiphertext,
 		&allowedModels, &allowedRoutes, &vk.RateLimitPolicy, &vk.QuotaPolicy,
 		&exp, &vk.Version, &vk.CreatedAt, &vk.UpdatedAt)
 	vk.AllowedModels = []string(allowedModels)
 	vk.AllowedRoutes = []string(allowedRoutes)
+	vk.HasTokenVault = len(vk.TokenCiphertext) > 0
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, store.ErrNotFound
 	}
@@ -583,8 +596,9 @@ func (s *Store) UpsertVirtualKey(ctx context.Context, vk domain.VirtualKey, acto
 	err = tx.QueryRowContext(ctx, `
 		INSERT INTO virtual_keys (
 			key_id, display_name, team_id, member_id, status, verifier_algorithm, verifier_version,
-			verifier_secret_name, verifier_digest, allowed_models, allowed_routes, rate_limit_policy, quota_policy, expires_at, version
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,1)
+			verifier_secret_name, verifier_digest, token_key_id, token_nonce, token_ciphertext,
+			allowed_models, allowed_routes, rate_limit_policy, quota_policy, expires_at, version
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,1)
 		ON CONFLICT (key_id) DO UPDATE SET
 			display_name = EXCLUDED.display_name,
 			status = EXCLUDED.status,
@@ -592,6 +606,9 @@ func (s *Store) UpsertVirtualKey(ctx context.Context, vk domain.VirtualKey, acto
 			verifier_version = EXCLUDED.verifier_version,
 			verifier_secret_name = EXCLUDED.verifier_secret_name,
 			verifier_digest = EXCLUDED.verifier_digest,
+			token_key_id = CASE WHEN EXCLUDED.token_ciphertext IS NOT NULL THEN EXCLUDED.token_key_id ELSE virtual_keys.token_key_id END,
+			token_nonce = CASE WHEN EXCLUDED.token_ciphertext IS NOT NULL THEN EXCLUDED.token_nonce ELSE virtual_keys.token_nonce END,
+			token_ciphertext = CASE WHEN EXCLUDED.token_ciphertext IS NOT NULL THEN EXCLUDED.token_ciphertext ELSE virtual_keys.token_ciphertext END,
 			allowed_models = EXCLUDED.allowed_models,
 			allowed_routes = EXCLUDED.allowed_routes,
 			rate_limit_policy = EXCLUDED.rate_limit_policy,
@@ -599,11 +616,12 @@ func (s *Store) UpsertVirtualKey(ctx context.Context, vk domain.VirtualKey, acto
 			expires_at = EXCLUDED.expires_at,
 			version = virtual_keys.version + 1,
 			updated_at = NOW()
-		RETURNING version, created_at, updated_at
+		RETURNING version, created_at, updated_at, (token_ciphertext IS NOT NULL)
 	`, vk.KeyID, vk.DisplayName, vk.TeamID, vk.MemberID, vk.Status, vk.VerifierAlgorithm, vk.VerifierVersion,
-		vk.VerifierSecretName, vk.VerifierDigest, nonNilStrings(vk.AllowedModels), nonNilStrings(vk.AllowedRoutes),
+		vk.VerifierSecretName, vk.VerifierDigest, vk.TokenKeyID, vk.TokenNonce, vk.TokenCiphertext,
+		nonNilStrings(vk.AllowedModels), nonNilStrings(vk.AllowedRoutes),
 		nullableStr(vk.RateLimitPolicy), nullableStr(vk.QuotaPolicy), vk.ExpiresAt).
-		Scan(&vk.Version, &vk.CreatedAt, &vk.UpdatedAt)
+		Scan(&vk.Version, &vk.CreatedAt, &vk.UpdatedAt, &vk.HasTokenVault)
 	if err != nil {
 		return nil, err
 	}
@@ -614,6 +632,9 @@ func (s *Store) UpsertVirtualKey(ctx context.Context, vk domain.VirtualKey, acto
 		return nil, err
 	}
 	vk.VerifierDigest = nil
+	vk.TokenKeyID = ""
+	vk.TokenNonce = nil
+	vk.TokenCiphertext = nil
 	vk.Token = plainToken
 	return &vk, nil
 }
