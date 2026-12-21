@@ -44,6 +44,7 @@ type Options struct {
 	UIHandler         http.Handler
 	ChatHandler       http.Handler
 	DB                *sql.DB // optional; checked in /readyz when non-nil
+	KafkaHealthCheck  func() bool // optional; checked in /readyz when non-nil
 	AdminToken        string
 	AllowInsecureDev  bool
 	AllowRegistration *bool
@@ -320,6 +321,10 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "postgres not ready", http.StatusServiceUnavailable)
 			return
 		}
+	}
+	if s.opts.KafkaHealthCheck != nil && !s.opts.KafkaHealthCheck() {
+		http.Error(w, "kafka ingest not ready", http.StatusServiceUnavailable)
+		return
 	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte("ok\n"))

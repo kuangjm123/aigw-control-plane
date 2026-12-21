@@ -91,6 +91,37 @@ type Config struct {
 		MaxFallbackAttempts    int      `yaml:"max_fallback_attempts"`
 		MaxRetryAfter          string   `yaml:"max_retry_after"`
 	} `yaml:"security"`
+
+	Ingest struct {
+		GRPCEnabled *bool             `yaml:"grpc_enabled"`
+		Kafka       KafkaIngestConfig `yaml:"kafka"`
+	} `yaml:"ingest"`
+}
+
+// KafkaIngestConfig configures the control-plane Kafka consumers for Usage and Billing.
+type KafkaIngestConfig struct {
+	Enabled         bool     `yaml:"enabled"`
+	Brokers         []string `yaml:"brokers"`
+	UsageTopic      string   `yaml:"usage_topic"`
+	BillingTopic    string   `yaml:"billing_topic"`
+	UsageDLQTopic   string   `yaml:"usage_dlq_topic"`
+	BillingDLQTopic string   `yaml:"billing_dlq_topic"`
+	UsageGroupID    string   `yaml:"usage_group_id"`
+	BillingGroupID  string   `yaml:"billing_group_id"`
+	MaxPollRecords  int      `yaml:"max_poll_records"`
+	RequireNodeAuth bool     `yaml:"require_node_auth"`
+	TLS             struct {
+		Enabled            bool   `yaml:"enabled"`
+		CAFile             string `yaml:"ca_file"`
+		CertFile           string `yaml:"cert_file"`
+		KeyFile            string `yaml:"key_file"`
+		InsecureSkipVerify bool   `yaml:"insecure_skip_verify"`
+	} `yaml:"tls"`
+	SASL struct {
+		Mechanism   string `yaml:"mechanism"`
+		UsernameEnv string `yaml:"username_env"`
+		PasswordEnv string `yaml:"password_env"`
+	} `yaml:"sasl"`
 }
 
 // MasterKeyRef locates one 32-byte AES-256-GCM master key.
@@ -219,6 +250,104 @@ func (c *Config) ApplyDefaults() {
 			}
 		}
 	}
+
+	c.applyIngestDefaults()
+}
+
+func (c *Config) applyIngestDefaults() {
+	if raw := strings.TrimSpace(os.Getenv("AIGW_INGEST_GRPC_ENABLED")); raw != "" {
+		v := strings.EqualFold(raw, "true") || raw == "1"
+		c.Ingest.GRPCEnabled = &v
+	}
+	if raw := strings.TrimSpace(os.Getenv("AIGW_KAFKA_ENABLED")); raw != "" {
+		c.Ingest.Kafka.Enabled = strings.EqualFold(raw, "true") || raw == "1"
+	}
+	if raw := strings.TrimSpace(os.Getenv("AIGW_KAFKA_BROKERS")); raw != "" {
+		var brokers []string
+		for _, item := range strings.Split(raw, ",") {
+			if s := strings.TrimSpace(item); s != "" {
+				brokers = append(brokers, s)
+			}
+		}
+		if len(brokers) > 0 {
+			c.Ingest.Kafka.Brokers = brokers
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("AIGW_KAFKA_USAGE_TOPIC")); v != "" {
+		c.Ingest.Kafka.UsageTopic = v
+	} else if c.Ingest.Kafka.UsageTopic == "" {
+		c.Ingest.Kafka.UsageTopic = "aigw.usage.v1"
+	}
+	if v := strings.TrimSpace(os.Getenv("AIGW_KAFKA_BILLING_TOPIC")); v != "" {
+		c.Ingest.Kafka.BillingTopic = v
+	} else if c.Ingest.Kafka.BillingTopic == "" {
+		c.Ingest.Kafka.BillingTopic = "aigw.billing.v1"
+	}
+	if v := strings.TrimSpace(os.Getenv("AIGW_KAFKA_USAGE_DLQ_TOPIC")); v != "" {
+		c.Ingest.Kafka.UsageDLQTopic = v
+	} else if c.Ingest.Kafka.UsageDLQTopic == "" {
+		c.Ingest.Kafka.UsageDLQTopic = "aigw.usage.dlq.v1"
+	}
+	if v := strings.TrimSpace(os.Getenv("AIGW_KAFKA_BILLING_DLQ_TOPIC")); v != "" {
+		c.Ingest.Kafka.BillingDLQTopic = v
+	} else if c.Ingest.Kafka.BillingDLQTopic == "" {
+		c.Ingest.Kafka.BillingDLQTopic = "aigw.billing.dlq.v1"
+	}
+	if v := strings.TrimSpace(os.Getenv("AIGW_KAFKA_USAGE_GROUP_ID")); v != "" {
+		c.Ingest.Kafka.UsageGroupID = v
+	} else if c.Ingest.Kafka.UsageGroupID == "" {
+		c.Ingest.Kafka.UsageGroupID = "aigw-control-plane-usage"
+	}
+	if v := strings.TrimSpace(os.Getenv("AIGW_KAFKA_BILLING_GROUP_ID")); v != "" {
+		c.Ingest.Kafka.BillingGroupID = v
+	} else if c.Ingest.Kafka.BillingGroupID == "" {
+		c.Ingest.Kafka.BillingGroupID = "aigw-control-plane-billing"
+	}
+	if c.Ingest.Kafka.MaxPollRecords <= 0 {
+		c.Ingest.Kafka.MaxPollRecords = 200
+	}
+	if raw := strings.TrimSpace(os.Getenv("AIGW_KAFKA_REQUIRE_NODE_AUTH")); raw != "" {
+		c.Ingest.Kafka.RequireNodeAuth = strings.EqualFold(raw, "true") || raw == "1"
+	}
+	if raw := strings.TrimSpace(os.Getenv("AIGW_KAFKA_TLS_ENABLED")); raw != "" {
+		c.Ingest.Kafka.TLS.Enabled = strings.EqualFold(raw, "true") || raw == "1"
+	}
+	if v := strings.TrimSpace(os.Getenv("AIGW_KAFKA_TLS_CA_FILE")); v != "" {
+		c.Ingest.Kafka.TLS.CAFile = v
+		c.Ingest.Kafka.TLS.Enabled = true
+	}
+	if v := strings.TrimSpace(os.Getenv("AIGW_KAFKA_TLS_CERT_FILE")); v != "" {
+		c.Ingest.Kafka.TLS.CertFile = v
+		c.Ingest.Kafka.TLS.Enabled = true
+	}
+	if v := strings.TrimSpace(os.Getenv("AIGW_KAFKA_TLS_KEY_FILE")); v != "" {
+		c.Ingest.Kafka.TLS.KeyFile = v
+		c.Ingest.Kafka.TLS.Enabled = true
+	}
+	if raw := strings.TrimSpace(os.Getenv("AIGW_KAFKA_TLS_INSECURE_SKIP_VERIFY")); raw != "" {
+		c.Ingest.Kafka.TLS.InsecureSkipVerify = strings.EqualFold(raw, "true") || raw == "1"
+	}
+	if v := strings.TrimSpace(os.Getenv("AIGW_KAFKA_SASL_MECHANISM")); v != "" {
+		c.Ingest.Kafka.SASL.Mechanism = strings.ToUpper(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("AIGW_KAFKA_SASL_USERNAME_ENV")); v != "" {
+		c.Ingest.Kafka.SASL.UsernameEnv = v
+	} else if c.Ingest.Kafka.SASL.Mechanism != "" && c.Ingest.Kafka.SASL.UsernameEnv == "" {
+		c.Ingest.Kafka.SASL.UsernameEnv = "AIGW_KAFKA_SASL_USERNAME"
+	}
+	if v := strings.TrimSpace(os.Getenv("AIGW_KAFKA_SASL_PASSWORD_ENV")); v != "" {
+		c.Ingest.Kafka.SASL.PasswordEnv = v
+	} else if c.Ingest.Kafka.SASL.Mechanism != "" && c.Ingest.Kafka.SASL.PasswordEnv == "" {
+		c.Ingest.Kafka.SASL.PasswordEnv = "AIGW_KAFKA_SASL_PASSWORD"
+	}
+}
+
+// IngestGRPCEnabled reports whether the gRPC Usage/Billing ingest listeners should start (defaults true).
+func (c *Config) IngestGRPCEnabled() bool {
+	if c == nil || c.Ingest.GRPCEnabled == nil {
+		return true
+	}
+	return *c.Ingest.GRPCEnabled
 }
 
 // PostgresAutoMigrate reports whether DDL migration runs on startup (defaults true).

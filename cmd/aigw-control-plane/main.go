@@ -104,6 +104,7 @@ func main() {
 		adsGRPCSrv     *grpc.Server
 		usageGRPCSrv   *grpc.Server
 		billingGRPCSrv *grpc.Server
+		kafkaRunner    *ingest.KafkaRunner
 		caGRPCSrv      *grpc.Server
 		certProv       *ca.ServerCertProvider
 		httpSrv        *http.Server
@@ -190,33 +191,43 @@ func main() {
 	}
 
 	if cfg.HasComponent("ingest") {
-		grpcOpts, err := buildGRPCServerOptions(cfg, certProv)
-		if err != nil {
-			log.Fatalf("ingest grpc tls: %v", err)
-		}
-		usageLn, err := net.Listen("tcp", cfg.Server.UsageAddress)
-		if err != nil {
-			log.Fatalf("listen usage %s: %v", cfg.Server.UsageAddress, err)
-		}
-		billingLn, err := net.Listen("tcp", cfg.Server.BillingAddress)
-		if err != nil {
-			log.Fatalf("listen billing %s: %v", cfg.Server.BillingAddress, err)
-		}
-		usageGRPCSrv = grpc.NewServer(grpcOpts...)
-		aigwv1.RegisterUsageIngestServer(usageGRPCSrv, ingestSrv)
-		billingGRPCSrv = grpc.NewServer(grpcOpts...)
-		aigwv1.RegisterBillingIngestServer(billingGRPCSrv, ingestSrv)
+		if cfg.IngestGRPCEnabled() {
+			grpcOpts, err := buildGRPCServerOptions(cfg, certProv)
+			if err != nil {
+				log.Fatalf("ingest grpc tls: %v", err)
+			}
+			usageLn, err := net.Listen("tcp", cfg.Server.UsageAddress)
+			if err != nil {
+				log.Fatalf("listen usage %s: %v", cfg.Server.UsageAddress, err)
+			}
+			billingLn, err := net.Listen("tcp", cfg.Server.BillingAddress)
+			if err != nil {
+				log.Fatalf("listen billing %s: %v", cfg.Server.BillingAddress, err)
+			}
+			usageGRPCSrv = grpc.NewServer(grpcOpts...)
+			aigwv1.RegisterUsageIngestServer(usageGRPCSrv, ingestSrv)
+			billingGRPCSrv = grpc.NewServer(grpcOpts...)
+			aigwv1.RegisterBillingIngestServer(billingGRPCSrv, ingestSrv)
 
-		go func() {
-			if err := usageGRPCSrv.Serve(usageLn); err != nil {
-				log.Printf("usage ingest server stopped: %v", err)
+			go func() {
+				if err := usageGRPCSrv.Serve(usageLn); err != nil {
+					log.Printf("usage ingest server stopped: %v", err)
+				}
+			}()
+			go func() {
+				if err := billingGRPCSrv.Serve(billingLn); err != nil {
+					log.Printf("billing ingest server stopped: %v", err)
+				}
+			}()
+		}
+		if cfg.Ingest.Kafka.Enabled {
+			var err error
+			kafkaRunner, err = ingest.NewKafkaRunner(ctx, cfg.Ingest.Kafka, ledgerStore, cfgStore, statsReg)
+			if err != nil {
+				log.Fatalf("ingest kafka init: %v", err)
 			}
-		}()
-		go func() {
-			if err := billingGRPCSrv.Serve(billingLn); err != nil {
-				log.Printf("billing ingest server stopped: %v", err)
-			}
-		}()
+			kafkaRunner.Start(ctx)
+		}
 		go reconcile.NewSweeper(ledgerStore, statsReg).Run(ctx, cfg.SweepDuration())
 	}
 
@@ -261,6 +272,10 @@ func main() {
 				return strings.TrimSpace(vk.TeamID), true
 			},
 		})
+		var kafkaHealthy func() bool
+		if kafkaRunner != nil {
+			kafkaHealthy = kafkaRunner.Healthy
+		}
 		apiSrv := adminapi.NewServer(adminapi.Options{
 			Store:             cfgStore,
 			Ledger:            ledgerStore,
@@ -274,6 +289,7 @@ func main() {
 			UIHandler:         web.Handler(),
 			ChatHandler:       chatHandler,
 			DB:                db,
+			KafkaHealthCheck:  kafkaHealthy,
 			AdminToken:        adminToken,
 			AllowInsecureDev:  cfg.Auth.AllowInsecureDev,
 			AllowRegistration: cfg.Auth.AllowRegistration,
@@ -300,14 +316,17 @@ func main() {
 	if db != nil {
 		mode = "postgres"
 	}
-	log.Printf("aigw-control-plane started: instance=%s mode=%s k8s_mode=%v components=%v ads=%s usage=%s billing=%s http=%s chat=/deepseek-chat/ dataplane=%s",
-		cfg.InstanceID, mode, cfg.IsKubernetesMode(), cfg.Components, cfg.Server.ADSAddress, cfg.Server.UsageAddress, cfg.Server.BillingAddress, cfg.Server.HTTPAddress, cfg.Server.DataPlaneURL)
+	log.Printf("aigw-control-plane started: instance=%s mode=%s k8s_mode=%v components=%v ads=%s ingest_grpc=%v usage=%s billing=%s ingest_kafka=%v kafka_brokers=%v http=%s chat=/deepseek-chat/ dataplane=%s",
+		cfg.InstanceID, mode, cfg.IsKubernetesMode(), cfg.Components, cfg.Server.ADSAddress, cfg.IngestGRPCEnabled(), cfg.Server.UsageAddress, cfg.Server.BillingAddress, cfg.Ingest.Kafka.Enabled, cfg.Ingest.Kafka.Brokers, cfg.Server.HTTPAddress, cfg.Server.DataPlaneURL)
 
 	<-ctx.Done()
 	if httpSrv != nil {
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = httpSrv.Shutdown(shutCtx)
 		cancel()
+	}
+	if kafkaRunner != nil {
+		kafkaRunner.Close()
 	}
 	if usageGRPCSrv != nil {
 		usageGRPCSrv.GracefulStop()

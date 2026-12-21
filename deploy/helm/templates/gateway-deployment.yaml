@@ -60,10 +60,33 @@ spec:
 {{- end }}
             - name: AIGW_TOKEN_FILE
               value: "/var/run/secrets/aigw/token/token"
+{{- if .Values.kafka.enabled }}
+            - name: AIGW_REPORTING_BACKEND
+              value: "kafka"
+            - name: AIGW_KAFKA_BROKERS
+              value: {{ join "," .Values.kafka.brokers | quote }}
+            - name: AIGW_KAFKA_USAGE_TOPIC
+              value: {{ .Values.kafka.topics.usage | quote }}
+            - name: AIGW_KAFKA_BILLING_TOPIC
+              value: {{ .Values.kafka.topics.billing | quote }}
+{{- if and .Values.kafka.sasl.enabled .Values.kafka.sasl.existingSecretName }}
+            - name: AIGW_KAFKA_SASL_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.kafka.sasl.existingSecretName }}
+                  key: {{ .Values.kafka.sasl.usernameKey }}
+            - name: AIGW_KAFKA_SASL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.kafka.sasl.existingSecretName }}
+                  key: {{ .Values.kafka.sasl.passwordKey }}
+{{- end }}
+{{- else }}
             - name: AIGW_USAGE_GRPC_ADDRESS
               value: {{ include "aigw.controlPlaneUsageAddress" . | quote }}
             - name: AIGW_BILLING_GRPC_ADDRESS
               value: {{ include "aigw.controlPlaneBillingAddress" . | quote }}
+{{- end }}
 {{- if .Values.gateway.redis.enabled }}
             - name: AIGW_REDIS_ADDRESS
               value: {{ include "aigw.redisAddress" . | quote }}
@@ -103,6 +126,13 @@ spec:
               mountPath: /var/run/secrets/aigw/ca-root-cert
               readOnly: true
 {{- end }}
+{{- if and .Values.kafka.enabled .Values.kafka.tls.enabled .Values.kafka.tls.existingSecretName }}
+            - name: kafka-tls
+              mountPath: /var/run/secrets/aigw/kafka-tls
+              readOnly: true
+{{- end }}
+            - name: govoy-outbox
+              mountPath: /var/lib/govoy/outbox
       volumes:
         - name: bootstrap
           configMap:
@@ -118,4 +148,16 @@ spec:
         - name: aigw-ca-root
           configMap:
             name: aigw-ca-root-cert
+{{- end }}
+{{- if and .Values.kafka.enabled .Values.kafka.tls.enabled .Values.kafka.tls.existingSecretName }}
+        - name: kafka-tls
+          secret:
+            secretName: {{ .Values.kafka.tls.existingSecretName }}
+{{- end }}
+        - name: govoy-outbox
+{{- if .Values.gateway.outbox.existingClaim }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.gateway.outbox.existingClaim }}
+{{- else }}
+          emptyDir: {}
 {{- end }}

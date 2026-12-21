@@ -34,7 +34,82 @@ data:
           operation_timeout: 50ms
 {{- end }}
       reporting:
+{{- if .Values.kafka.enabled }}
         usage:
+          backend: kafka
+          kafka:
+            brokers:
+{{- range .Values.kafka.brokers }}
+              - {{ . | quote }}
+{{- end }}
+            topic: {{ .Values.kafka.topics.usage | quote }}
+            required_acks: {{ .Values.kafka.producer.usageRequiredAcks | quote }}
+            compression: {{ .Values.kafka.producer.compression | quote }}
+{{- if .Values.kafka.tls.enabled }}
+            tls:
+              enabled: true
+{{- if .Values.kafka.tls.existingSecretName }}
+{{- if .Values.kafka.tls.caKey }}
+              ca_file: /var/run/secrets/aigw/kafka-tls/{{ .Values.kafka.tls.caKey }}
+{{- end }}
+{{- if .Values.kafka.tls.certKey }}
+              cert_file: /var/run/secrets/aigw/kafka-tls/{{ .Values.kafka.tls.certKey }}
+{{- end }}
+{{- if .Values.kafka.tls.keyKey }}
+              key_file: /var/run/secrets/aigw/kafka-tls/{{ .Values.kafka.tls.keyKey }}
+{{- end }}
+{{- end }}
+              insecure_skip_verify: {{ .Values.kafka.tls.insecureSkipVerify }}
+{{- end }}
+{{- if .Values.kafka.sasl.enabled }}
+            sasl:
+              mechanism: {{ .Values.kafka.sasl.mechanism | quote }}
+              username_env: AIGW_KAFKA_SASL_USERNAME
+              password_env: AIGW_KAFKA_SASL_PASSWORD
+{{- end }}
+          batch_size: 200
+          flush_interval: 1s
+          outbox_dir: /var/lib/govoy/outbox/usage
+          max_outbox_bytes: 67108864
+        billing:
+          backend: kafka
+          kafka:
+            brokers:
+{{- range .Values.kafka.brokers }}
+              - {{ . | quote }}
+{{- end }}
+            topic: {{ .Values.kafka.topics.billing | quote }}
+            required_acks: {{ .Values.kafka.producer.billingRequiredAcks | quote }}
+            compression: {{ .Values.kafka.producer.compression | quote }}
+{{- if .Values.kafka.tls.enabled }}
+            tls:
+              enabled: true
+{{- if .Values.kafka.tls.existingSecretName }}
+{{- if .Values.kafka.tls.caKey }}
+              ca_file: /var/run/secrets/aigw/kafka-tls/{{ .Values.kafka.tls.caKey }}
+{{- end }}
+{{- if .Values.kafka.tls.certKey }}
+              cert_file: /var/run/secrets/aigw/kafka-tls/{{ .Values.kafka.tls.certKey }}
+{{- end }}
+{{- if .Values.kafka.tls.keyKey }}
+              key_file: /var/run/secrets/aigw/kafka-tls/{{ .Values.kafka.tls.keyKey }}
+{{- end }}
+{{- end }}
+              insecure_skip_verify: {{ .Values.kafka.tls.insecureSkipVerify }}
+{{- end }}
+{{- if .Values.kafka.sasl.enabled }}
+            sasl:
+              mechanism: {{ .Values.kafka.sasl.mechanism | quote }}
+              username_env: AIGW_KAFKA_SASL_USERNAME
+              password_env: AIGW_KAFKA_SASL_PASSWORD
+{{- end }}
+          batch_size: 100
+          flush_interval: 500ms
+          outbox_dir: /var/lib/govoy/outbox/billing
+          max_outbox_bytes: 67108864
+{{- else }}
+        usage:
+          backend: grpc
           grpc_address: {{ include "aigw.controlPlaneUsageAddress" . }}
           insecure: true
           batch_size: 200
@@ -42,12 +117,14 @@ data:
           outbox_dir: /var/lib/govoy/outbox/usage
           max_outbox_bytes: 67108864
         billing:
+          backend: grpc
           grpc_address: {{ include "aigw.controlPlaneBillingAddress" . }}
           insecure: true
           batch_size: 100
           flush_interval: 500ms
           outbox_dir: /var/lib/govoy/outbox/billing
           max_outbox_bytes: 67108864
+{{- end }}
       security:
         allowed_provider_domains:
 {{- range .Values.gateway.security.allowedProviderDomains }}

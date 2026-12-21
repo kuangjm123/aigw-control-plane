@@ -57,6 +57,9 @@ gateway:
   redis:
     enabled: false
     address: "" # 留空则拼接 <release>-redis.<namespace>.svc.<clusterDomain>:6379
+  outbox:
+    # 默认挂 emptyDir；若需节点级/持久化存储，可配置已有 PVC（如 ReadWriteMany 或单副本场景）
+    existingClaim: ""
   security:
     allowedProviderDomains:
       - api.openai.com
@@ -66,3 +69,37 @@ gateway:
     requireAuth: true
     maxFallbackAttempts: 5
     maxRetryAfter: 5s
+
+# Kubernetes 模式对接外部 Kafka（不内置 Kafka Broker）。
+# 设为 enabled: true 时，Usage/Billing 上行通道走 Kafka，ADS/CA 保持 gRPC；
+# 设为 enabled: false 时，自动回退控制面 18011/18012 gRPC Ingest。
+kafka:
+  enabled: false
+  brokers: [] # 例如 ["kafka-0.kafka-headless.kafka.svc.cluster.local:9092"]
+  # 灰度迁移期间可设为 true，允许控制面同时开放 gRPC + Kafka 双收
+  keepGRPCIngest: false
+  topics:
+    usage: aigw.usage.v1
+    billing: aigw.billing.v1
+    usageDLQ: aigw.usage.dlq.v1
+    billingDLQ: aigw.billing.dlq.v1
+  consumerGroups:
+    usage: aigw-control-plane-usage
+    billing: aigw-control-plane-billing
+  producer:
+    usageRequiredAcks: leader
+    billingRequiredAcks: all
+    compression: snappy
+  tls:
+    enabled: false
+    existingSecretName: "" # 含 ca.crt，mTLS 额外含 tls.crt / tls.key
+    caKey: ca.crt
+    certKey: ""
+    keyKey: ""
+    insecureSkipVerify: false
+  sasl:
+    enabled: false
+    mechanism: SCRAM-SHA-256 # PLAIN | SCRAM-SHA-256 | SCRAM-SHA-512
+    existingSecretName: ""   # 含 username / password
+    usernameKey: username
+    passwordKey: password

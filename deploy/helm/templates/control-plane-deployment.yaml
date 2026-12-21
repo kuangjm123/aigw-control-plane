@@ -62,6 +62,18 @@ spec:
                   key: {{ .Values.controlPlane.auth.jwtSecretKey }}
                   optional: true
 {{- end }}
+{{- if and .Values.kafka.enabled .Values.kafka.sasl.enabled .Values.kafka.sasl.existingSecretName }}
+            - name: AIGW_KAFKA_SASL_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.kafka.sasl.existingSecretName }}
+                  key: {{ .Values.kafka.sasl.usernameKey }}
+            - name: AIGW_KAFKA_SASL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.kafka.sasl.existingSecretName }}
+                  key: {{ .Values.kafka.sasl.passwordKey }}
+{{- end }}
           ports:
             - name: grpc-ads
               containerPort: {{ .Values.controlPlane.service.adsPort }}
@@ -89,7 +101,17 @@ spec:
             - name: config
               mountPath: /etc/aigw
               readOnly: true
+{{- if and .Values.kafka.enabled .Values.kafka.tls.enabled .Values.kafka.tls.existingSecretName }}
+            - name: kafka-tls
+              mountPath: /var/run/secrets/aigw/kafka-tls
+              readOnly: true
+{{- end }}
       volumes:
         - name: config
           configMap:
             name: {{ include "aigw.controlPlaneServiceName" . }}-config
+{{- if and .Values.kafka.enabled .Values.kafka.tls.enabled .Values.kafka.tls.existingSecretName }}
+        - name: kafka-tls
+          secret:
+            secretName: {{ .Values.kafka.tls.existingSecretName }}
+{{- end }}

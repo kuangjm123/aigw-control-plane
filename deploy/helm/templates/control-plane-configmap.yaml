@@ -53,3 +53,39 @@ data:
       block_private_ips: {{ .Values.gateway.security.blockPrivateIPs }}
       max_fallback_attempts: {{ .Values.gateway.security.maxFallbackAttempts }}
       max_retry_after: {{ .Values.gateway.security.maxRetryAfter }}
+    ingest:
+      grpc_enabled: {{ if .Values.kafka.enabled }}{{ .Values.kafka.keepGRPCIngest }}{{ else }}true{{ end }}
+      kafka:
+        enabled: {{ .Values.kafka.enabled }}
+{{- if .Values.kafka.enabled }}
+        brokers:
+{{- range .Values.kafka.brokers }}
+          - {{ . | quote }}
+{{- end }}
+        usage_topic: {{ .Values.kafka.topics.usage | quote }}
+        billing_topic: {{ .Values.kafka.topics.billing | quote }}
+        usage_dlq_topic: {{ .Values.kafka.topics.usageDLQ | quote }}
+        billing_dlq_topic: {{ .Values.kafka.topics.billingDLQ | quote }}
+        usage_group_id: {{ .Values.kafka.consumerGroups.usage | quote }}
+        billing_group_id: {{ .Values.kafka.consumerGroups.billing | quote }}
+        tls:
+          enabled: {{ .Values.kafka.tls.enabled }}
+{{- if and .Values.kafka.tls.enabled .Values.kafka.tls.existingSecretName }}
+{{- if .Values.kafka.tls.caKey }}
+          ca_file: /var/run/secrets/aigw/kafka-tls/{{ .Values.kafka.tls.caKey }}
+{{- end }}
+{{- if .Values.kafka.tls.certKey }}
+          cert_file: /var/run/secrets/aigw/kafka-tls/{{ .Values.kafka.tls.certKey }}
+{{- end }}
+{{- if .Values.kafka.tls.keyKey }}
+          key_file: /var/run/secrets/aigw/kafka-tls/{{ .Values.kafka.tls.keyKey }}
+{{- end }}
+{{- end }}
+          insecure_skip_verify: {{ .Values.kafka.tls.insecureSkipVerify }}
+{{- if .Values.kafka.sasl.enabled }}
+        sasl:
+          mechanism: {{ .Values.kafka.sasl.mechanism | quote }}
+          username_env: AIGW_KAFKA_SASL_USERNAME
+          password_env: AIGW_KAFKA_SASL_PASSWORD
+{{- end }}
+{{- end }}
