@@ -1,0 +1,142 @@
+/* ==========================================================================
+   AIGW Control Plane — Design Tokens (Dark Obsidian & Light Daylight)
+   ========================================================================== */
+
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Surface elevation scale */
+  --bg-canvas: #080c14;
+  --bg-surface: #0d1320;
+  --bg-elevated: #131b2e;
+  --bg-elevated-2: #19233a;
+  --bg-subtle: #0a101c;
+  --bg-input: #0a101d;
+  --bg-glass: rgba(13, 19, 32, 0.78);
+  --bg-overlay: rgba(4, 7, 13, 0.72);
+
+  /* Borders */
+  --border: rgba(148, 163, 184, 0.14);
+  --border-strong: rgba(148, 163, 184, 0.25);
+  --border-accent: rgba(56, 189, 248, 0.42);
+
+  /* Typography colors */
+  --text: #f1f5f9;
+  --text-secondary: #cbd5e1;
+  --muted: #8494ad;
+  --code-bg: rgba(15, 23, 42, 0.85);
+  --code-text: #7dd3fc;
+
+  /* Brand accents */
+  --accent: #38bdf8;
+  --accent-strong: #0ea5e9;
+  --accent-2: #818cf8;
+  --accent-ink: #04121f;
+  --accent-soft: rgba(56, 189, 248, 0.13);
+  --accent-gradient: linear-gradient(135deg, #38bdf8 0%, #6366f1 100%);
+  --accent-glow: 0 0 24px rgba(56, 189, 248, 0.18);
+
+  /* Semantic statuses */
+  --ok: #34d399;
+  --ok-soft: rgba(52, 211, 153, 0.13);
+  --ok-border: rgba(52, 211, 153, 0.35);
+
+  --warn: #fbbf24;
+  --warn-soft: rgba(251, 191, 36, 0.13);
+  --warn-border: rgba(251, 191, 36, 0.35);
+
+  --err: #f87171;
+  --err-soft: rgba(248, 113, 113, 0.14);
+  --err-border: rgba(248, 113, 113, 0.38);
+
+  --info: #38bdf8;
+  --info-soft: rgba(56, 189, 248, 0.13);
+  --info-border: rgba(56, 189, 248, 0.35);
+
+  /* Shadows */
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.38);
+  --shadow-lg: 0 20px 56px rgba(0, 0, 0, 0.55);
+  --focus-ring: 0 0 0 3px rgba(56, 189, 248, 0.32);
+
+  /* Auth & hero ambient effects */
+  --grid-dot: rgba(148, 163, 184, 0.12);
+  --aurora-1: rgba(56, 189, 248, 0.16);
+  --aurora-2: rgba(99, 102, 241, 0.15);
+
+  /* Layout & geometry */
+  --sidebar-w: 256px;
+  --topbar-h: 62px;
+  --radius-xs: 5px;
+  --radius-sm: 7px;
+  --radius-md: 11px;
+  --radius-lg: 15px;
+  --radius-xl: 20px;
+  --radius-pill: 999px;
+
+  /* Font stacks */
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Motion */
+  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --t-fast: 140ms;
+  --t-med: 220ms;
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+
+  --bg-canvas: #f4f6fb;
+  --bg-surface: #ffffff;
+  --bg-elevated: #ffffff;
+  --bg-elevated-2: #f1f5f9;
+  --bg-subtle: #f8fafc;
+  --bg-input: #ffffff;
+  --bg-glass: rgba(255, 255, 255, 0.84);
+  --bg-overlay: rgba(15, 23, 42, 0.42);
+
+  --border: rgba(15, 23, 42, 0.09);
+  --border-strong: rgba(15, 23, 42, 0.17);
+  --border-accent: rgba(2, 132, 199, 0.38);
+
+  --text: #0f172a;
+  --text-secondary: #334155;
+  --muted: #64748b;
+  --code-bg: #eef2f8;
+  --code-text: #0369a1;
+
+  --accent: #0284c7;
+  --accent-strong: #0369a1;
+  --accent-2: #4f46e5;
+  --accent-ink: #ffffff;
+  --accent-soft: rgba(2, 132, 199, 0.09);
+  --accent-gradient: linear-gradient(135deg, #0284c7 0%, #4f46e5 100%);
+  --accent-glow: 0 6px 20px rgba(2, 132, 199, 0.18);
+
+  --ok: #059669;
+  --ok-soft: rgba(5, 150, 105, 0.10);
+  --ok-border: rgba(5, 150, 105, 0.28);
+
+  --warn: #b45309;
+  --warn-soft: rgba(217, 119, 6, 0.11);
+  --warn-border: rgba(217, 119, 6, 0.30);
+
+  --err: #dc2626;
+  --err-soft: rgba(220, 38, 38, 0.10);
+  --err-border: rgba(220, 38, 38, 0.28);
+
+  --info: #0284c7;
+  --info-soft: rgba(2, 132, 199, 0.10);
+  --info-border: rgba(2, 132, 199, 0.28);
+
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --shadow-md: 0 6px 20px rgba(15, 23, 42, 0.07);
+  --shadow-lg: 0 20px 50px rgba(15, 23, 42, 0.14);
+  --focus-ring: 0 0 0 3px rgba(2, 132, 199, 0.25);
+
+  --grid-dot: rgba(15, 23, 42, 0.08);
+  --aurora-1: rgba(56, 189, 248, 0.18);
+  --aurora-2: rgba(99, 102, 241, 0.14);
+}
