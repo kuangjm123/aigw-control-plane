@@ -9,11 +9,11 @@ import { showToast } from '../ui/toast.js';
 import { createProviderProbeController } from './providers-probe.js';
 
 const PRESETS = {
-  deepseek: { id: 'deepseek', baseURL: 'https://api.deepseek.com', style: 'API_STYLE_OPENAI_CHAT_COMPLETIONS', models: 'deepseek-chat, deepseek-reasoner' },
-  openai: { id: 'openai', baseURL: 'https://api.openai.com', style: 'API_STYLE_OPENAI_CHAT_COMPLETIONS', models: 'gpt-4o, gpt-4o-mini' },
-  anthropic: { id: 'anthropic', baseURL: 'https://api.anthropic.com', style: 'API_STYLE_ANTHROPIC_MESSAGES', models: 'claude-3-7-sonnet-latest' },
-  gemini: { id: 'gemini', baseURL: 'https://generativelanguage.googleapis.com', style: 'API_STYLE_GEMINI', models: 'gemini-2.5-flash, gemini-2.5-pro' },
-  ollama: { id: 'ollama', baseURL: 'https://ollama.internal', style: 'API_STYLE_OLLAMA', models: 'llama3.2, qwen2.5' },
+  deepseek: { id: 'deepseek', baseURL: 'https://api.deepseek.com', style: 'API_STYLE_OPENAI_CHAT_COMPLETIONS', models: '' },
+  openai: { id: 'openai', baseURL: 'https://api.openai.com', style: 'API_STYLE_OPENAI_CHAT_COMPLETIONS', models: '' },
+  anthropic: { id: 'anthropic', baseURL: 'https://api.anthropic.com', style: 'API_STYLE_ANTHROPIC_MESSAGES', models: '' },
+  gemini: { id: 'gemini', baseURL: 'https://generativelanguage.googleapis.com', style: 'API_STYLE_GEMINI', models: '' },
+  ollama: { id: 'ollama', baseURL: 'https://ollama.internal', style: 'API_STYLE_OLLAMA', models: '' },
   custom: { id: 'custom', baseURL: '', style: 'API_STYLE_OPENAI_CHAT_COMPLETIONS', models: '' },
 };
 
