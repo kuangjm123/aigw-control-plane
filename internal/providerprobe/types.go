@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"go-voy/pkg/controlplane/pricing"
 )
 
 // Protocol identifies a canonical upstream AI wire protocol.
@@ -103,10 +105,11 @@ func (d Draft) HasAnyURL() bool {
 		strings.TrimSpace(d.OllamaURL) != ""
 }
 
-// ModelEntry represents one discovered upstream model.
+// ModelEntry represents one discovered upstream model (with optional upstream pricing).
 type ModelEntry struct {
-	ID   string `json:"id"`
-	Name string `json:"name,omitempty"`
+	ID      string         `json:"id"`
+	Name    string         `json:"name,omitempty"`
+	Pricing *pricing.Price `json:"pricing,omitempty"`
 }
 
 // ListResult is the output of Flow 1 (manual model list fetch) and Flow 3 (post-save fetch).

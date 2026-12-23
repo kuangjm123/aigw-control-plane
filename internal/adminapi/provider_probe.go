@@ -291,6 +291,7 @@ func (s *Server) handleProviderRefresh(w http.ResponseWriter, r *http.Request, o
 	}
 
 	before, snap := s.prober.Cache().SaveLiveSides(poolName, res)
+	s.ingestUpstreamModelPricing(id, snap.Models)
 	currentModels := s.currentPoolRouteModels(ctx, poolName)
 	updatedModels, dropped := providerprobe.DropGonePicks(before, snap.Models, currentModels)
 	if len(updatedModels) == 0 && len(snap.Models) > 0 {
@@ -382,6 +383,7 @@ func (s *Server) buildBackgroundFetchTasks(ctx context.Context, views []Provider
 				APIKey:       providerprobe.FirstKey(string(plain)),
 			},
 			OnFetched: func(fCtx context.Context, before map[string]struct{}, snap providerprobe.LiveSnapshot) {
+				s.ingestUpstreamModelPricing(pvCopy.ID, snap.Models)
 				cur := s.currentPoolRouteModels(fCtx, pvCopy.PoolName)
 				updated, dropped := providerprobe.DropGonePicks(before, snap.Models, cur)
 				if len(updated) == 0 && len(snap.Models) > 0 {
