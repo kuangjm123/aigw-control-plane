@@ -19,6 +19,7 @@ import (
 	_ "github.com/jackc/pgx/v5/stdlib"
 
 	"go-voy/pkg/controlplane/ledger"
+	"go-voy/pkg/controlplane/pricing"
 
 	"aigw-control-plane/internal/adminapi"
 	"aigw-control-plane/internal/auth"
@@ -109,9 +110,23 @@ func main() {
 	}
 	jwtMgr := auth.NewJWTManager([]byte(jwtSecret), 15*time.Minute)
 
+	pricingCatalog := pricing.NewCatalog(pricing.CatalogOptions{
+		CatalogURL: cfg.Pricing.CatalogURL,
+		CacheDir:   cfg.Pricing.CacheDir,
+		StaleTTL:   cfg.PricingSyncDuration(),
+	})
+	pricingEngine := pricing.NewEngine(pricingCatalog)
+	if aware, ok := ledgerStore.(ledger.PricingEngineAware); ok {
+		aware.SetPricingEngine(pricingEngine)
+	}
+	if cfg.PricingAutoSyncEnabled() {
+		pricingCatalog.StartAutoSync(ctx, cfg.PricingSyncDuration(), cfg.PricingSyncOnStartEnabled())
+	}
+
 	apiSrv := adminapi.NewServer(adminapi.Options{
 		Store:             cfgStore,
 		Ledger:            ledgerStore,
+		Pricing:           pricingEngine,
 		Validator:         val,
 		Keys:              keyRing,
 		JWT:               jwtMgr,

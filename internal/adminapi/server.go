@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"go-voy/pkg/controlplane/ledger"
+	"go-voy/pkg/controlplane/pricing"
 	"go-voy/pkg/stats"
 
 	"aigw-control-plane/internal/auth"
@@ -35,6 +36,7 @@ import (
 type Options struct {
 	Store             store.ConfigStore
 	Ledger            ledger.LedgerStore
+	Pricing           *pricing.Engine
 	Stats             *stats.Registry
 	Validator         *validator.Validator
 	Keys              *crypto.MasterKeyRing
@@ -64,6 +66,9 @@ type Server struct {
 
 // NewServer constructs and wires all Admin API routes.
 func NewServer(opts Options) *Server {
+	if opts.Pricing == nil {
+		opts.Pricing = pricing.NewEngine(nil)
+	}
 	s := &Server{
 		opts:   opts,
 		mux:    http.NewServeMux(),
@@ -182,6 +187,12 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/billing/ledger", s.auth(s.handleListLedgerEntries))
 	s.mux.HandleFunc("GET /api/v1/pricing", s.auth(s.handleListPricing))
 	s.mux.HandleFunc("PUT /api/v1/pricing", s.auth(s.handleUpsertPricing))
+	s.mux.HandleFunc("GET /api/v1/pricing/catalog/status", s.auth(s.handlePricingCatalogStatus))
+	s.mux.HandleFunc("POST /api/v1/pricing/catalog/sync", s.auth(s.handlePricingCatalogSync))
+	s.mux.HandleFunc("GET /api/v1/pricing/catalog/models", s.auth(s.handlePricingCatalogModels))
+	s.mux.HandleFunc("POST /api/v1/pricing/resolve", s.auth(s.handlePricingResolve))
+	s.mux.HandleFunc("GET /api/v1/pricing/overrides", s.auth(s.handleGetPricingOverrides))
+	s.mux.HandleFunc("PUT /api/v1/pricing/overrides", s.auth(s.handlePutPricingOverrides))
 
 	// GitOps (C4)
 	s.mux.HandleFunc("POST /api/v1/gitops/plan", s.auth(s.handleGitOpsPlan))

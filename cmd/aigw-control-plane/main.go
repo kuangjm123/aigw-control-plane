@@ -44,6 +44,7 @@ import (
 	aigwv1 "go-voy/api/aigw/v1"
 	cav1 "go-voy/api/ca/v1"
 	"go-voy/pkg/controlplane/ledger"
+	"go-voy/pkg/controlplane/pricing"
 	"go-voy/pkg/controlplane/reconcile"
 	"go-voy/pkg/stats"
 )
@@ -231,6 +232,19 @@ func main() {
 		go reconcile.NewSweeper(ledgerStore, statsReg).Run(ctx, cfg.SweepDuration())
 	}
 
+	pricingCatalog := pricing.NewCatalog(pricing.CatalogOptions{
+		CatalogURL: cfg.Pricing.CatalogURL,
+		CacheDir:   cfg.Pricing.CacheDir,
+		StaleTTL:   cfg.PricingSyncDuration(),
+	})
+	pricingEngine := pricing.NewEngine(pricingCatalog)
+	if aware, ok := ledgerStore.(ledger.PricingEngineAware); ok {
+		aware.SetPricingEngine(pricingEngine)
+	}
+	if cfg.PricingAutoSyncEnabled() {
+		pricingCatalog.StartAutoSync(ctx, cfg.PricingSyncDuration(), cfg.PricingSyncOnStartEnabled())
+	}
+
 	if cfg.HasComponent("api") {
 		adminToken := os.Getenv(cfg.Auth.AdminTokenEnv)
 		jwtEnv := cfg.Auth.JWTSecretEnv
@@ -279,6 +293,7 @@ func main() {
 		apiSrv := adminapi.NewServer(adminapi.Options{
 			Store:             cfgStore,
 			Ledger:            ledgerStore,
+			Pricing:           pricingEngine,
 			Stats:             statsReg,
 			Validator:         val,
 			Keys:              keyRing,

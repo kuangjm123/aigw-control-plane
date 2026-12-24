@@ -474,6 +474,7 @@ func (s *Server) upsertProvider(w http.ResponseWriter, r *http.Request, ownerTea
 				modelsFetchError = fetchErr.Error()
 			} else {
 				before, snap := s.prober.Cache().SaveLiveSides(poolName, listRes)
+				s.ingestUpstreamModelPricing(req.ID, snap.Models)
 				liveModels = snap.Models
 				retrievalCount = snap.Retrieval
 				if !snap.FetchedAt.IsZero() {

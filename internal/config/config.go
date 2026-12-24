@@ -97,6 +97,14 @@ type Config struct {
 		GRPCEnabled *bool             `yaml:"grpc_enabled"`
 		Kafka       KafkaIngestConfig `yaml:"kafka"`
 	} `yaml:"ingest"`
+
+	Pricing struct {
+		AutoSync     *bool  `yaml:"auto_sync"`
+		SyncOnStart  *bool  `yaml:"sync_on_start"`
+		CatalogURL   string `yaml:"catalog_url"`
+		CacheDir     string `yaml:"cache_dir"`
+		SyncInterval string `yaml:"sync_interval"`
+	} `yaml:"pricing"`
 }
 
 // KafkaIngestConfig configures the control-plane Kafka consumers for Usage and Billing.
@@ -262,6 +270,59 @@ func (c *Config) ApplyDefaults() {
 	}
 
 	c.applyIngestDefaults()
+	c.applyPricingDefaults()
+}
+
+func (c *Config) applyPricingDefaults() {
+	if raw := strings.TrimSpace(os.Getenv("AIGW_PRICING_AUTO_SYNC")); raw != "" {
+		v := strings.EqualFold(raw, "true") || raw == "1"
+		c.Pricing.AutoSync = &v
+	}
+	if raw := strings.TrimSpace(os.Getenv("AIGW_PRICING_SYNC_ON_START")); raw != "" {
+		v := strings.EqualFold(raw, "true") || raw == "1"
+		c.Pricing.SyncOnStart = &v
+	}
+	if v := strings.TrimSpace(os.Getenv("AIGW_PRICING_CATALOG_URL")); v != "" {
+		c.Pricing.CatalogURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("AIGW_PRICING_CACHE_DIR")); v != "" {
+		c.Pricing.CacheDir = v
+	} else if c.Pricing.CacheDir == "" {
+		c.Pricing.CacheDir = os.TempDir() + string(os.PathSeparator) + "aigw-pricing-cache"
+	}
+	if v := strings.TrimSpace(os.Getenv("AIGW_PRICING_SYNC_INTERVAL")); v != "" {
+		c.Pricing.SyncInterval = v
+	} else if c.Pricing.SyncInterval == "" {
+		c.Pricing.SyncInterval = "24h"
+	}
+}
+
+// PricingAutoSyncEnabled reports whether background models.dev sync is enabled (defaults true).
+func (c *Config) PricingAutoSyncEnabled() bool {
+	if c == nil || c.Pricing.AutoSync == nil {
+		return true
+	}
+	return *c.Pricing.AutoSync
+}
+
+// PricingSyncOnStartEnabled reports whether stale catalog triggers an async sync on boot (defaults true).
+func (c *Config) PricingSyncOnStartEnabled() bool {
+	if c == nil || c.Pricing.SyncOnStart == nil {
+		return true
+	}
+	return *c.Pricing.SyncOnStart
+}
+
+// PricingSyncDuration parses Pricing.SyncInterval with a 24h default.
+func (c *Config) PricingSyncDuration() time.Duration {
+	if c == nil {
+		return 24 * time.Hour
+	}
+	d, err := time.ParseDuration(c.Pricing.SyncInterval)
+	if err != nil || d <= 0 {
+		return 24 * time.Hour
+	}
+	return d
 }
 
 func (c *Config) applyIngestDefaults() {

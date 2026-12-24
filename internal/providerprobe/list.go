@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"go-voy/pkg/controlplane/pricing"
 )
 
 type authMode string
@@ -628,11 +630,12 @@ func (p *Prober) fetchOllama(
 // dropping image/video/audio-only models.
 func parseModelListPage(body []byte) (models []ModelEntry, retrieval int, hasMore bool, lastID string, err error) {
 	type rawItem struct {
-		ID          string `json:"id"`
-		Name        string `json:"name"`
-		DisplayName string `json:"display_name"`
-		Slug        string `json:"slug"`
-		Model       string `json:"model"`
+		ID          string                     `json:"id"`
+		Name        string                     `json:"name"`
+		DisplayName string                     `json:"display_name"`
+		Slug        string                     `json:"slug"`
+		Model       string                     `json:"model"`
+		Pricing     *pricing.OpenRouterPricing `json:"pricing"`
 	}
 	var envelope struct {
 		Data    []rawItem `json:"data"`
@@ -675,7 +678,14 @@ func parseModelListPage(body []byte) (models []ModelEntry, retrieval int, hasMor
 		}
 		seen[id] = struct{}{}
 		friendly := firstNonEmpty(it.DisplayName, it.Name)
-		models = append(models, NormalizeModelEntry(id, friendly))
+		entry := NormalizeModelEntry(id, friendly)
+		if it.Pricing != nil {
+			if parsedPrice, ok := pricing.ParseOpenRouterPricing(*it.Pricing); ok {
+				cp := parsedPrice
+				entry.Pricing = &cp
+			}
+		}
+		models = append(models, entry)
 	}
 	if hasMore && lastID == "" && len(items) > 0 {
 		last := items[len(items)-1]
