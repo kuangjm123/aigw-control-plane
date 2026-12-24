@@ -158,31 +158,58 @@
 
   var tries = 0;
   var loadedKey = "";
+  var failedKey = "";
+  var loading = false;
+  function isValidVKFormat(k) {
+    var dot = k.indexOf(".");
+    return k.indexOf("vk_") === 0 && dot > 3 && dot < k.length - 1;
+  }
   function load() {
+    if (loading) return;
     var key = (store.get(KEY) || "").trim();
     if (!key) {
-      // Wait for the user to enter their issued VirtualKey (vk_...) in chat-demo's dialog.
-      if (tries++ < 600) setTimeout(load, 1000);
       return;
     }
+    if (!isValidVKFormat(key)) {
+      failedKey = key;
+      return;
+    }
+    if (key === failedKey) {
+      return;
+    }
+    loading = true;
     var headers = { Authorization: "Bearer " + key };
     fetch("models", { headers: headers })
-      .then(function (r) { return r.ok ? r.json() : null; })
-      .then(function (list) {
+      .then(function (r) {
+        if (r.status === 401 || r.status === 403) {
+          failedKey = key;
+          return { stop: true };
+        }
+        if (!r.ok) return { stop: false };
+        return r.json().then(function (list) { return { stop: false, list: list }; });
+      })
+      .then(function (res) {
+        loading = false;
+        if (!res || res.stop) return;
+        var list = res.list;
         if (list && list.data && list.data.length) {
           loadedKey = key;
+          failedKey = "";
           mount(list);
-        } else if (tries++ < 600) {
+        } else if (tries++ < 20) {
           setTimeout(load, 3000);
         }
       })
-      .catch(function () { if (tries++ < 600) setTimeout(load, 3000); });
+      .catch(function () {
+        loading = false;
+        if (tries++ < 20) setTimeout(load, 3000);
+      });
   }
 
-  // Watch for VirtualKey updates made inside chat-demo's Settings modal.
+  // Watch for VirtualKey updates made inside chat-demo's Settings modal or Console injection.
   setInterval(function () {
     var key = (store.get(KEY) || "").trim();
-    if (key && loadedKey && key !== loadedKey) {
+    if (key && key !== loadedKey && key !== failedKey) {
       tries = 0;
       load();
     }
