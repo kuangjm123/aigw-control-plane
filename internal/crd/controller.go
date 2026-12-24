@@ -16,6 +16,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
@@ -237,6 +238,20 @@ func (c *Controller) runInformers(ctx context.Context, resyncPeriod time.Duratio
 	secretInf := kubeFactory.Core().V1().Secrets()
 	esInf := kubeFactory.Discovery().V1().EndpointSlices()
 	podInf := podFactory.Core().V1().Pods()
+	var ingLister interface {
+		List(selector labels.Selector) ([]*networkingv1.Ingress, error)
+	}
+	var ingHasSynced cache.InformerSynced
+	if c.gatewayAPIEnabled {
+		ingInf := kubeFactory.Networking().V1().Ingresses()
+		_, _ = ingInf.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
+			AddFunc:    func(any) { c.triggerSync() },
+			UpdateFunc: func(any, any) { c.triggerSync() },
+			DeleteFunc: func(any) { c.triggerSync() },
+		})
+		ingLister = ingInf.Lister()
+		ingHasSynced = ingInf.Informer().HasSynced
+	}
 
 	sbInf := dynFactory.ForResource(gvrSecretBinding)
 	clInf := dynFactory.ForResource(gvrCluster)
@@ -345,8 +360,7 @@ func (c *Controller) runInformers(ctx context.Context, resyncPeriod time.Duratio
 	podFactory.Start(ctx.Done())
 	dynFactory.Start(ctx.Done())
 
-	if !cache.WaitForCacheSync(
-		ctx.Done(),
+	synced := []cache.InformerSynced{
 		secretInf.Informer().HasSynced,
 		esInf.Informer().HasSynced,
 		podInf.Informer().HasSynced,
@@ -358,7 +372,11 @@ func (c *Controller) runInformers(ctx context.Context, resyncPeriod time.Duratio
 		qInf.Informer().HasSynced,
 		rtInf.Informer().HasSynced,
 		ngInf.Informer().HasSynced,
-	) {
+	}
+	if ingHasSynced != nil {
+		synced = append(synced, ingHasSynced)
+	}
+	if !cache.WaitForCacheSync(ctx.Done(), synced...) {
 		return
 	}
 
@@ -366,6 +384,9 @@ func (c *Controller) runInformers(ctx context.Context, resyncPeriod time.Duratio
 	syncCaches := func() {
 		c.syncFromInformerCaches(ctx, secretInf.Lister(), esInf.Lister(), sbInf.Lister(), clInf.Lister(), poolInf.Lister(), fbInf.Lister(), rlInf.Lister(), qInf.Lister(), rtInf.Lister(), ngInf.Lister())
 		c.syncGatewayAPIResources(ctx)
+		if ingLister != nil {
+			c.syncIngressResources(ctx, ingLister)
+		}
 	}
 	syncCaches()
 
@@ -439,6 +460,29 @@ func (c *Controller) syncGatewayAPIResources(ctx context.Context) {
 	}
 }
 
+// syncIngressResources translates standard Kubernetes networking.k8s.io/v1
+// Ingress objects into AIGW clusters and routes via gatewayir.Translator.
+func (c *Controller) syncIngressResources(ctx context.Context, lister interface {
+	List(selector labels.Selector) ([]*networkingv1.Ingress, error)
+}) {
+	if !c.gatewayAPIEnabled || lister == nil || c.rec == nil || c.rec.store == nil {
+		return
+	}
+	ings, err := lister.List(labels.Everything())
+	if err != nil || len(ings) == 0 {
+		return
+	}
+	tr := &gatewayir.Translator{DefaultRouteConfigName: "k8s_ingress_routes"}
+	ir, err := tr.TranslateIngress(ings)
+	if err != nil {
+		log.Printf("crd: ingress translate error: %v", err)
+		return
+	}
+	if err := tr.ApplyToStore(ctx, c.rec.store, crdActor, ir); err != nil {
+		log.Printf("crd: ingress apply error: %v", err)
+	}
+}
+
 func decodeK8sGateway(item *unstructured.Unstructured) gatewayir.GatewaySpec {
 	gw := gatewayir.GatewaySpec{
 		Name:      item.GetName(),
@@ -458,17 +502,41 @@ func decodeK8sGateway(item *unstructured.Unstructured) gatewayir.GatewaySpec {
 			Protocol string `json:"protocol"`
 			Port     uint32 `json:"port"`
 			Hostname string `json:"hostname"`
+			TLS      *struct {
+				CertificateRefs []struct {
+					Name      string `json:"name"`
+					Namespace string `json:"namespace"`
+				} `json:"certificateRefs"`
+			} `json:"tls"`
 		} `json:"listeners"`
 	}
 	if err := json.Unmarshal(b, &k8sSpec); err != nil {
 		return gw
 	}
 	for _, l := range k8sSpec.Listeners {
+		var tlsSecrets []string
+		if l.TLS != nil {
+			for _, ref := range l.TLS.CertificateRefs {
+				if ref.Name == "" {
+					continue
+				}
+				secNS := ref.Namespace
+				if secNS == "" {
+					secNS = gw.Namespace
+				}
+				if secNS != "" {
+					tlsSecrets = append(tlsSecrets, secNS+"/"+ref.Name)
+				} else {
+					tlsSecrets = append(tlsSecrets, ref.Name)
+				}
+			}
+		}
 		gw.Listeners = append(gw.Listeners, gatewayir.GatewayListener{
-			Name:     l.Name,
-			Protocol: l.Protocol,
-			Port:     l.Port,
-			Hostname: l.Hostname,
+			Name:       l.Name,
+			Protocol:   l.Protocol,
+			Port:       l.Port,
+			Hostname:   l.Hostname,
+			TLSSecrets: tlsSecrets,
 		})
 	}
 	return gw

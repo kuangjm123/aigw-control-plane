@@ -16,6 +16,45 @@ export function createAdvancedTab() {
       <div class="panel">
         <div class="panel-head">
           <div class="panel-title-wrap">
+            <h3 class="panel-title">${icon('server')}<span>动态网关监听入口 (xDS LDS)</span></h3>
+            <p class="panel-subtitle">统一编排数据面 HTTP/HTTPS 监听端口、SNI 域名与 SDS TLS 证书，通过 LDS 热下发至 go-voy 节点。</p>
+          </div>
+        </div>
+
+        <div class="row mb-sm">
+          <input id="lsName" class="input-inline" type="text" placeholder="名称 (如 ai_ingress_http)" />
+          <input id="lsAddr" class="input-inline" type="text" value="0.0.0.0" placeholder="绑定地址" />
+          <input id="lsPort" class="input-inline" type="number" min="1" max="65535" value="10080" placeholder="端口" />
+          <select id="lsProto" class="input-inline">
+            <option value="HTTP">HTTP</option>
+            <option value="HTTPS">HTTPS</option>
+          </select>
+          <input id="lsRoute" class="input-inline" type="text" value="ai_routes" placeholder="RouteConfig (ai_routes)" />
+          <input id="lsTLS" class="input-inline" type="text" placeholder="TLS Secret (HTTPS 必填)" />
+          <button type="button" class="btn btn-primary" data-adv-action="putListener">保存并热下发</button>
+        </div>
+
+        <div class="table-wrap mt-md">
+          <table>
+            <thead>
+              <tr>
+                <th>名称</th>
+                <th>监听地址</th>
+                <th>协议</th>
+                <th>绑定路由 (RDS)</th>
+                <th>TLS 证书 (SDS)</th>
+                <th>来源</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="tblListeners"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <div class="panel-title-wrap">
             <h3 class="panel-title">${icon('lock')}<span>底层密钥托管库 (SDS) — 高级操作</span></h3>
             <p class="panel-subtitle">直接管理 TLS 证书、CA 信任链、VK_HMAC 签名密钥或原始加密凭证。</p>
           </div>
@@ -94,7 +133,35 @@ export function createAdvancedTab() {
       if (!btn) return;
       const act = btn.dataset.advAction;
       try {
-        if (act === 'putSecret') {
+        if (act === 'putListener') {
+          const name = el.querySelector('#lsName').value.trim();
+          const port = Number(el.querySelector('#lsPort').value);
+          if (!name || !port) {
+            showToast('请填写监听名称与合法端口', 'err');
+            return;
+          }
+          await api('PUT', `/api/v1/listeners/${encodeURIComponent(name)}`, {
+            address: el.querySelector('#lsAddr').value.trim() || '0.0.0.0',
+            port,
+            protocol: el.querySelector('#lsProto').value,
+            route_config_name: el.querySelector('#lsRoute').value.trim() || 'ai_routes',
+            tls_cert_secret: el.querySelector('#lsTLS').value.trim(),
+          });
+          showToast(`监听 ${name} 已保存并触发 LDS 下发`);
+          await loadListeners();
+        } else if (act === 'deleteListener') {
+          const name = btn.dataset.name;
+          const ok = await confirmModal({
+            title: `删除动态监听 ${name}`,
+            message: '删除后数据面将优雅排空并关闭该动态监听端口，确认删除吗？',
+            confirmText: '确认删除',
+            danger: true,
+          });
+          if (!ok) return;
+          await api('DELETE', `/api/v1/listeners/${encodeURIComponent(name)}`);
+          showToast('监听已删除');
+          await loadListeners();
+        } else if (act === 'putSecret') {
           const team = el.querySelector('#secTeam').value;
           const kind = el.querySelector('#secKind').value;
           const path = team ? `/api/v1/teams/${encodeURIComponent(team)}/secrets` : '/api/v1/secrets';
@@ -151,6 +218,25 @@ export function createAdvancedTab() {
     rootEl.querySelector('#secKeyPEMWrap').classList.toggle('hidden', kind !== 'TLS_CERTIFICATE');
   }
 
+  async function loadListeners() {
+    if (!rootEl || !roleFlags().isAdmin) return;
+    const items = (await api('GET', '/api/v1/listeners').catch(() => [])) || [];
+    rootEl.querySelector('#tblListeners').innerHTML =
+      items
+        .map(
+          (l) => `<tr>
+            <td><code>${esc(l.name)}</code></td>
+            <td><code>${esc((l.address || '0.0.0.0') + ':' + l.port)}</code></td>
+            <td><span class="badge ${l.protocol === 'HTTPS' ? 'ok' : 'info'}">${esc(l.protocol || 'HTTP')}</span></td>
+            <td><code>${esc(l.route_config_name)}</code></td>
+            <td>${l.tls_cert_secret ? `<code>${esc(l.tls_cert_secret)}</code>` : '—'}</td>
+            <td><span class="badge neutral">${esc(l.source || 'UI_API')}</span></td>
+            <td><button type="button" class="btn btn-danger btn-xs" data-adv-action="deleteListener" data-name="${esc(l.name)}">${icon('trash', 'icon-sm')} 删除</button></td>
+          </tr>`
+        )
+        .join('') || '<tr><td colspan="7"><div class="empty-state"><div class="empty-state-title">尚未配置动态 LDS 监听（数据面将使用引导文件默认监听）</div></div></td></tr>';
+  }
+
   async function loadSecrets() {
     if (!rootEl || !roleFlags().isAdmin) return;
     const team = rootEl.querySelector('#secTeam').value;
@@ -186,14 +272,16 @@ export function createAdvancedTab() {
   async function load() {
     render();
     if (!roleFlags().isAdmin) return;
-    const [, clusters, pools, routes] = await Promise.all([
+    const [, , clusters, pools, routes, listeners] = await Promise.all([
+      loadListeners(),
       loadSecrets(),
       api('GET', '/api/v1/clusters').catch(() => []),
       api('GET', '/api/v1/provider-pools').catch(() => []),
       api('GET', '/api/v1/routes').catch(() => []),
+      api('GET', '/api/v1/listeners').catch(() => []),
     ]);
     rootEl.querySelector('#routingDump').textContent = JSON.stringify(
-      { clusters, provider_pools: pools, routes },
+      { listeners, clusters, provider_pools: pools, routes },
       null,
       2
     );

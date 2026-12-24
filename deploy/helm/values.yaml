@@ -14,6 +14,9 @@ controlPlane:
     usagePort: 18011
     billingPort: 18012
     caPort: 18013
+  # 可选：浏览器 Playground / SDK 接入向导展示的公网网关入口（如 https://ai.example.com）；
+  # 留空时由前端根据网关端口自动推导，控制面内网转发始终使用网关 K8s Service 地址。
+  publicDataPlaneUrl: ""
   ca:
     enabled: true
     trustDomain: cluster.local
@@ -50,6 +53,11 @@ gateway:
       - CDS
       - RDS
   adminPort: 9901
+  # 容器内实际监听的非特权端口；留空（0）时默认与 service.httpPort / httpsPort 保持一致。
+  # 对齐 Higress 生产实践：可设 service.httpPort=80、container.httpPort=8080 实现非 root 监听。
+  container:
+    httpPort: 0
+    httpsPort: 0
   service:
     type: LoadBalancer
     httpPort: 10080

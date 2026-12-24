@@ -293,8 +293,10 @@ func main() {
 			AdminToken:        adminToken,
 			AllowInsecureDev:  cfg.Auth.AllowInsecureDev,
 			AllowRegistration: cfg.Auth.AllowRegistration,
-			K8sMode:           cfg.IsKubernetesMode(),
-			GatewayPods:       gwPodStore,
+			K8sMode:            cfg.IsKubernetesMode(),
+			GatewayPods:        gwPodStore,
+			DataPlaneURL:       cfg.Server.DataPlaneURL,
+			PublicDataPlaneURL: cfg.Server.PublicDataPlaneURL,
 		})
 		httpLn, err := net.Listen("tcp", cfg.Server.HTTPAddress)
 		if err != nil {

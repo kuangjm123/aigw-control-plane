@@ -14,7 +14,9 @@ import (
 	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	endpointv3 "github.com/envoyproxy/go-control-plane/envoy/config/endpoint/v3"
+	listenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
 	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
+	hcmv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
 	tlsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/v3"
 	matcherv3 "github.com/envoyproxy/go-control-plane/envoy/type/matcher/v3"
 	"google.golang.org/protobuf/proto"
@@ -314,6 +316,30 @@ func (c *Compiler) CompileForNode(nodeID string, grant *domain.NodeGrant, bundle
 		rdsResources[rc.Name] = anyMsg
 	}
 
+	// 6b. LDS Listeners: filter by NodeGrant.RouteConfigNames when restricted and
+	// authorize referenced TLS/CA secrets for SDS delivery.
+	ldsResources := make(map[string]*anypb.Any)
+	for _, l := range bundle.Listeners {
+		if grant != nil && len(grant.RouteConfigNames) > 0 && !slices.Contains(grant.RouteConfigNames, l.RouteConfigName) {
+			continue
+		}
+		if l.TLSCertSecret != "" {
+			allowedSecrets[l.TLSCertSecret] = struct{}{}
+		}
+		if l.ClientCASecret != "" {
+			allowedSecrets[l.ClientCASecret] = struct{}{}
+		}
+		pbListener, err := buildEnvoyListener(l)
+		if err != nil {
+			return nil, fmt.Errorf("compile listener %q: %w", l.Name, err)
+		}
+		anyMsg, err := marshalDeterministicAny(pbListener)
+		if err != nil {
+			return nil, err
+		}
+		ldsResources[l.Name] = anyMsg
+	}
+
 	// 7. SDS Secrets: decrypt in-memory only for allowedSecrets referenced by this node.
 	sdsResources := make(map[string]*anypb.Any)
 	for _, meta := range bundle.Secrets {
@@ -355,6 +381,7 @@ func (c *Compiler) CompileForNode(nodeID string, grant *domain.NodeGrant, bundle
 			string(xds.FallbackPolicyType):  makeTypedSet(string(xds.FallbackPolicyType), true, fbResources),
 			string(xds.VirtualKeyType):      makeTypedSet(string(xds.VirtualKeyType), true, vkResources),
 			string(xds.RouteType):           makeTypedSet(string(xds.RouteType), false, rdsResources),
+			string(xds.ListenerType):        makeTypedSet(string(xds.ListenerType), true, ldsResources),
 		},
 	}
 	return snap, nil
@@ -732,4 +759,115 @@ func buildEnvoySecret(name string, kind domain.SecretKind, plain []byte) (*tlsv3
 	default:
 		return nil, fmt.Errorf("unsupported secret kind %q", kind)
 	}
+}
+
+func buildEnvoyListener(l domain.Listener) (*listenerv3.Listener, error) {
+	addr := l.Address
+	if addr == "" {
+		addr = "0.0.0.0"
+	}
+	enableAI := true
+	if l.EnableAIGateway != nil {
+		enableAI = *l.EnableAIGateway
+	}
+	var httpFilters []*hcmv3.HttpFilter
+	if enableAI {
+		httpFilters = append(httpFilters, &hcmv3.HttpFilter{Name: "go_voy.filters.http.aigw"})
+	}
+	httpFilters = append(httpFilters, &hcmv3.HttpFilter{Name: "envoy.filters.http.router"})
+
+	hcm := &hcmv3.HttpConnectionManager{
+		StatPrefix: l.Name,
+		ServerName: "go-voy",
+		RouteSpecifier: &hcmv3.HttpConnectionManager_Rds{
+			Rds: &hcmv3.Rds{
+				RouteConfigName: l.RouteConfigName,
+				ConfigSource: &corev3.ConfigSource{
+					ConfigSourceSpecifier: &corev3.ConfigSource_Ads{
+						Ads: &corev3.AggregatedConfigSource{},
+					},
+				},
+			},
+		},
+		HttpFilters: httpFilters,
+	}
+	if l.RequestTimeoutMs > 0 {
+		hcm.RequestTimeout = durationpb.New(time.Duration(l.RequestTimeoutMs) * time.Millisecond)
+	}
+	if l.IdleTimeoutMs > 0 {
+		hcm.CommonHttpProtocolOptions = &corev3.HttpProtocolOptions{
+			IdleTimeout: durationpb.New(time.Duration(l.IdleTimeoutMs) * time.Millisecond),
+		}
+	}
+	hcmAny, err := marshalDeterministicAny(hcm)
+	if err != nil {
+		return nil, err
+	}
+
+	chain := &listenerv3.FilterChain{
+		Name: "default",
+		Filters: []*listenerv3.Filter{{
+			Name:       "envoy.filters.network.http_connection_manager",
+			ConfigType: &listenerv3.Filter_TypedConfig{TypedConfig: hcmAny},
+		}},
+	}
+	if len(l.ServerNames) > 0 {
+		serverNames := append([]string(nil), l.ServerNames...)
+		sort.Strings(serverNames)
+		chain.FilterChainMatch = &listenerv3.FilterChainMatch{
+			ServerNames: serverNames,
+		}
+	}
+	if l.TLSCertSecret != "" || l.ClientCASecret != "" {
+		commonTLS := &tlsv3.CommonTlsContext{
+			AlpnProtocols: []string{"h2", "http/1.1"},
+		}
+		if l.TLSCertSecret != "" {
+			commonTLS.TlsCertificateSdsSecretConfigs = []*tlsv3.SdsSecretConfig{{
+				Name: l.TLSCertSecret,
+				SdsConfig: &corev3.ConfigSource{
+					ConfigSourceSpecifier: &corev3.ConfigSource_Ads{
+						Ads: &corev3.AggregatedConfigSource{},
+					},
+				},
+			}}
+		}
+		if l.ClientCASecret != "" {
+			commonTLS.ValidationContextType = &tlsv3.CommonTlsContext_ValidationContextSdsSecretConfig{
+				ValidationContextSdsSecretConfig: &tlsv3.SdsSecretConfig{
+					Name: l.ClientCASecret,
+					SdsConfig: &corev3.ConfigSource{
+						ConfigSourceSpecifier: &corev3.ConfigSource_Ads{
+							Ads: &corev3.AggregatedConfigSource{},
+						},
+					},
+				},
+			}
+		}
+		dtc := &tlsv3.DownstreamTlsContext{
+			CommonTlsContext:         commonTLS,
+			RequireClientCertificate: wrapperspb.Bool(l.RequireClientCert),
+		}
+		dtcAny, err := marshalDeterministicAny(dtc)
+		if err != nil {
+			return nil, err
+		}
+		chain.TransportSocket = &corev3.TransportSocket{
+			Name:       "envoy.transport_sockets.tls",
+			ConfigType: &corev3.TransportSocket_TypedConfig{TypedConfig: dtcAny},
+		}
+	}
+
+	return &listenerv3.Listener{
+		Name: l.Name,
+		Address: &corev3.Address{
+			Address: &corev3.Address_SocketAddress{
+				SocketAddress: &corev3.SocketAddress{
+					Address:       addr,
+					PortSpecifier: &corev3.SocketAddress_PortValue{PortValue: l.Port},
+				},
+			},
+		},
+		FilterChains: []*listenerv3.FilterChain{chain},
+	}, nil
 }

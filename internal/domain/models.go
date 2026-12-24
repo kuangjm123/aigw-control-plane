@@ -320,6 +320,28 @@ type RouteConfig struct {
 	UpdatedAt    time.Time     `json:"updated_at" yaml:"-"`
 }
 
+// Listener defines a dynamic downstream ingress listener compiled to Envoy LDS.
+type Listener struct {
+	Name                     string    `json:"name" yaml:"name"`
+	Address                  string    `json:"address" yaml:"address"`
+	Port                     uint32    `json:"port" yaml:"port"`
+	Protocol                 string    `json:"protocol" yaml:"protocol"` // HTTP | HTTPS
+	RouteConfigName          string    `json:"route_config_name" yaml:"route_config_name"`
+	ServerNames              []string  `json:"server_names,omitempty" yaml:"server_names,omitempty"`
+	TLSCertSecret            string    `json:"tls_cert_secret,omitempty" yaml:"tls_cert_secret,omitempty"`
+	ClientCASecret           string    `json:"client_ca_secret,omitempty" yaml:"client_ca_secret,omitempty"`
+	RequireClientCert        bool      `json:"require_client_cert,omitempty" yaml:"require_client_cert,omitempty"`
+	EnableAIGateway          *bool     `json:"enable_ai_gateway,omitempty" yaml:"enable_ai_gateway,omitempty"`
+	RequestTimeoutMs         int64     `json:"request_timeout_ms,omitempty" yaml:"request_timeout_ms,omitempty"`
+	IdleTimeoutMs            int64     `json:"idle_timeout_ms,omitempty" yaml:"idle_timeout_ms,omitempty"`
+	MaxConcurrentConnections int       `json:"max_concurrent_connections,omitempty" yaml:"max_concurrent_connections,omitempty"`
+	Source                   string    `json:"source" yaml:"-"`
+	SourceRef                string    `json:"source_ref,omitempty" yaml:"-"`
+	Version                  int64     `json:"version" yaml:"-"`
+	CreatedAt                time.Time `json:"created_at" yaml:"-"`
+	UpdatedAt                time.Time `json:"updated_at" yaml:"-"`
+}
+
 // NodeGrant authorizes an mTLS peer identity to host specific nodes, teams,
 // clusters, routes, and downstream listener secrets.
 type NodeGrant struct {
@@ -423,5 +445,6 @@ type FullConfigBundle struct {
 	RateLimitPolicies []RateLimitPolicy
 	QuotaPolicies     []QuotaPolicy
 	RouteConfigs      []RouteConfig
+	Listeners         []Listener
 	NodeGrants        []NodeGrant
 }

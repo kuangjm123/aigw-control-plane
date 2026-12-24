@@ -39,6 +39,7 @@ var pushOrder = []string{
 	string(xds.FallbackPolicyType),
 	string(xds.VirtualKeyType),
 	string(xds.RouteType),
+	string(xds.ListenerType),
 }
 
 // Metrics tracks ADS server counters.

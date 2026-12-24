@@ -81,6 +81,12 @@ type ConfigStore interface {
 	UpsertRouteConfig(ctx context.Context, r domain.RouteConfig, actor string) (*domain.RouteConfig, error)
 	DeleteRouteConfig(ctx context.Context, name, actor string) error
 
+	// Listeners (dynamic LDS ingress listeners)
+	ListListeners(ctx context.Context) ([]domain.Listener, error)
+	GetListener(ctx context.Context, name string) (*domain.Listener, error)
+	UpsertListener(ctx context.Context, l domain.Listener, actor string) (*domain.Listener, error)
+	DeleteListener(ctx context.Context, name, actor string) error
+
 	// NodeGrants & NodeSyncStatus
 	ListNodeGrants(ctx context.Context) ([]domain.NodeGrant, error)
 	GetNodeGrant(ctx context.Context, grantID string) (*domain.NodeGrant, error)

@@ -93,9 +93,9 @@ spec:
 {{- end }}
           ports:
             - name: http
-              containerPort: {{ .Values.gateway.service.httpPort }}
+              containerPort: {{ include "aigw.gatewayContainerHTTPPort" . }}
             - name: https
-              containerPort: {{ .Values.gateway.service.httpsPort }}
+              containerPort: {{ include "aigw.gatewayContainerHTTPSPort" . }}
             - name: admin
               containerPort: {{ .Values.gateway.adminPort }}
             - name: probe

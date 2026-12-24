@@ -3,7 +3,16 @@
 import { api, clearTokens, getToken, setOnUnauthorized } from './core/api.js';
 import { esc } from './core/format.js';
 import { getAccessibleTabs, getTabMeta, parseHashTab, resolveSafeTab, syncHash } from './core/router.js';
-import { applyTheme, notify, resetSessionState, roleFlags, state, subscribe, toggleTheme } from './core/store.js';
+import {
+  applyServerDataPlaneConfig,
+  applyTheme,
+  notify,
+  resetSessionState,
+  roleFlags,
+  state,
+  subscribe,
+  toggleTheme,
+} from './core/store.js';
 import { createAdvancedTab } from './tabs/advanced.js';
 import { mountAuthView } from './tabs/auth.js';
 import { createAuditTab } from './tabs/audit.js';
@@ -156,7 +165,8 @@ async function navigateTo(requestedId, { forceLoad = false } = {}) {
 async function loadBootstrap() {
   if (!state.me) return;
   const f = roleFlags();
-  const [providers, teams, myVKs, clusters, nodes] = await Promise.all([
+  const [sysCfg, providers, teams, myVKs, clusters, nodes] = await Promise.all([
+    api('GET', '/api/v1/system/config').catch(() => null),
     api('GET', '/api/v1/providers').catch(() => []),
     api('GET', '/api/v1/teams').catch(() => []),
     api('GET', '/api/v1/me/virtual-keys').catch(() => []),
@@ -164,6 +174,9 @@ async function loadBootstrap() {
     f.isAdmin ? api('GET', '/api/v1/nodes').catch(() => []) : Promise.resolve([]),
   ]);
 
+  if (sysCfg) {
+    applyServerDataPlaneConfig(sysCfg);
+  }
   state.providers = providers || [];
   state.teams = teams || [];
   state.myVKs = myVKs || [];

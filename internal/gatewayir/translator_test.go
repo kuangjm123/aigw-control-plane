@@ -103,4 +103,23 @@ func TestTranslateGatewayAPI(t *testing.T) {
 	if len(ir.VirtualHosts) != 1 || ir.VirtualHosts[0].Routes[0].PrefixRewrite != "/chat" {
 		t.Fatalf("unexpected virtual hosts: %+v", ir.VirtualHosts)
 	}
+	if len(ir.Listeners) != 1 {
+		t.Fatalf("expected 1 translated listener, got %+v", ir.Listeners)
+	}
+	l := ir.Listeners[0]
+	if l.Name != "gw-prod-main-gw-https" || l.Port != 443 || l.Protocol != "HTTPS" || l.TLSCertSecret != "prod/gw-cert" || l.RouteConfigName != "ai_routes" {
+		t.Fatalf("unexpected translated listener: %+v", l)
+	}
+	if len(l.ServerNames) != 1 || l.ServerNames[0] != "gw.example.com" {
+		t.Fatalf("unexpected server_names: %+v", l.ServerNames)
+	}
+
+	st := memory.New()
+	if err := tr.ApplyToStore(context.Background(), st, "gateway-controller", ir); err != nil {
+		t.Fatalf("ApplyToStore: %v", err)
+	}
+	stored, err := st.ListListeners(context.Background())
+	if err != nil || len(stored) != 1 || stored[0].Port != 443 {
+		t.Fatalf("expected persisted listener in store, got %+v err=%v", stored, err)
+	}
 }

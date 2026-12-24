@@ -15,6 +15,10 @@ data:
       http_address: 0.0.0.0:{{ .Values.controlPlane.service.httpPort }}
       usage_address: 0.0.0.0:{{ .Values.controlPlane.service.usagePort }}
       billing_address: 0.0.0.0:{{ .Values.controlPlane.service.billingPort }}
+      data_plane_url: {{ include "aigw.gatewayInternalURL" . | quote }}
+{{- if .Values.controlPlane.publicDataPlaneUrl }}
+      public_data_plane_url: {{ .Values.controlPlane.publicDataPlaneUrl | quote }}
+{{- end }}
       sweep_interval: 10s
       compile_debounce: 150ms
       reconcile_poll_interval: 15s

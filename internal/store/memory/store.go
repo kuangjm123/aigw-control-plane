@@ -30,6 +30,7 @@ type Store struct {
 	rateLimits  map[string]domain.RateLimitPolicy
 	quotas      map[string]domain.QuotaPolicy
 	routes      map[string]domain.RouteConfig
+	listeners   map[string]domain.Listener
 	nodeGrants  map[string]domain.NodeGrant
 	nodeSync    map[string]domain.NodeSyncStatus
 	users       map[string]domain.CPUser
@@ -53,6 +54,7 @@ func New() *Store {
 		rateLimits:  make(map[string]domain.RateLimitPolicy),
 		quotas:      make(map[string]domain.QuotaPolicy),
 		routes:      make(map[string]domain.RouteConfig),
+		listeners:   make(map[string]domain.Listener),
 		nodeGrants:  make(map[string]domain.NodeGrant),
 		nodeSync:    make(map[string]domain.NodeSyncStatus),
 		users:       make(map[string]domain.CPUser),
@@ -152,6 +154,9 @@ func (s *Store) snapshotBundleLocked(rev int64) *domain.FullConfigBundle {
 	}
 	for _, rt := range s.routes {
 		b.RouteConfigs = append(b.RouteConfigs, cloneRouteConfig(rt))
+	}
+	for _, l := range s.listeners {
+		b.Listeners = append(b.Listeners, cloneListener(l))
 	}
 	for _, g := range s.nodeGrants {
 		cp := g
@@ -824,6 +829,78 @@ func (s *Store) DeleteRouteConfig(_ context.Context, name, actor string) error {
 	return nil
 }
 
+// --- Listeners ---
+
+func cloneListener(l domain.Listener) domain.Listener {
+	cp := l
+	cp.ServerNames = append([]string(nil), l.ServerNames...)
+	if l.EnableAIGateway != nil {
+		v := *l.EnableAIGateway
+		cp.EnableAIGateway = &v
+	}
+	return cp
+}
+
+func (s *Store) ListListeners(context.Context) ([]domain.Listener, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]domain.Listener, 0, len(s.listeners))
+	for _, l := range s.listeners {
+		out = append(out, cloneListener(l))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
+}
+
+func (s *Store) GetListener(_ context.Context, name string) (*domain.Listener, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	l, ok := s.listeners[name]
+	if !ok {
+		return nil, store.ErrNotFound
+	}
+	cp := cloneListener(l)
+	return &cp, nil
+}
+
+func (s *Store) UpsertListener(_ context.Context, l domain.Listener, actor string) (*domain.Listener, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now().UTC()
+	if existing, ok := s.listeners[l.Name]; ok {
+		l.CreatedAt = existing.CreatedAt
+		l.Version = existing.Version + 1
+	} else {
+		l.CreatedAt = now
+		l.Version = 1
+	}
+	if l.Address == "" {
+		l.Address = "0.0.0.0"
+	}
+	if l.Protocol == "" {
+		l.Protocol = "HTTP"
+	}
+	if l.Source == "" {
+		l.Source = "UI_API"
+	}
+	l.UpdatedAt = now
+	s.listeners[l.Name] = cloneListener(l)
+	s.bumpRevisionLocked(actor, l.Source, "upsert listener "+l.Name)
+	cp := cloneListener(l)
+	return &cp, nil
+}
+
+func (s *Store) DeleteListener(_ context.Context, name, actor string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.listeners[name]; !ok {
+		return store.ErrNotFound
+	}
+	delete(s.listeners, name)
+	s.bumpRevisionLocked(actor, "UI_API", "delete listener "+name)
+	return nil
+}
+
 // --- NodeGrants & SyncStatus ---
 
 func (s *Store) ListNodeGrants(context.Context) ([]domain.NodeGrant, error) {
@@ -1100,6 +1177,10 @@ func (s *Store) RollbackToRevision(_ context.Context, revision int64, actor stri
 	s.routes = make(map[string]domain.RouteConfig, len(snap.RouteConfigs))
 	for _, rt := range snap.RouteConfigs {
 		s.routes[rt.Name] = rt
+	}
+	s.listeners = make(map[string]domain.Listener, len(snap.Listeners))
+	for _, l := range snap.Listeners {
+		s.listeners[l.Name] = cloneListener(l)
 	}
 	s.nodeGrants = make(map[string]domain.NodeGrant, len(snap.NodeGrants))
 	for _, g := range snap.NodeGrants {

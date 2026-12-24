@@ -102,7 +102,8 @@ services:
       AIGW_ALLOWED_SERVICE_ACCOUNTS: "docker/*"
       AIGW_POSTGRES_DSN: ${AIGW_POSTGRES_DSN:-postgres://aigw:aigw_dev_pass@postgres:5432/aigw_cp?sslmode=disable}
       AIGW_MASTER_KEY: ${AIGW_MASTER_KEY:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}
-      AIGW_DATA_PLANE_URL: ${AIGW_DATA_PLANE_URL:-http://govoy:10080}
+      AIGW_DATA_PLANE_URL: ${AIGW_DATA_PLANE_URL:-http://govoy:${AIGW_HTTP_PORT:-10080}}
+      AIGW_PUBLIC_DATA_PLANE_URL: ${AIGW_PUBLIC_DATA_PLANE_URL:-}
       AIGW_INGEST_GRPC_ENABLED: "false"
       AIGW_KAFKA_ENABLED: "true"
       AIGW_KAFKA_BROKERS: ${AIGW_KAFKA_BROKERS:-kafka:9092}
@@ -111,7 +112,7 @@ services:
     volumes:
       - ../configs/control-plane.yaml:/etc/aigw/control-plane.yaml:ro
       - ca_data:/var/lib/aigw/ca
-    ports: ["18010:18010", "18011:18011", "18012:18012", "18013:18013", "18080:18080"]
+    ports: ["18010:18010", "18011:18011", "18012:18012", "18013:18013", "${AIGW_CONSOLE_PORT:-18080}:18080"]
     healthcheck:
       test: ["CMD", "/usr/local/bin/aigw-control-plane", "-healthcheck", "http://127.0.0.1:18080/readyz"]
       interval: 5s
@@ -147,6 +148,8 @@ services:
       AIGW_CA_ADDRESS: control-plane:18013
       AIGW_JOIN_TOKEN: ${AIGW_JOIN_TOKEN:-aigw-dev-join-token}
       AIGW_ROOT_CA_FILE: /var/run/secrets/aigw/ca-root-cert/root-cert.pem
+      AIGW_HTTP_PORT: ${AIGW_HTTP_PORT:-10080}
+      AIGW_HTTPS_PORT: ${AIGW_HTTPS_PORT:-10443}
       AIGW_REDIS_ADDRESS: redis:6379
       AIGW_REPORTING_BACKEND: kafka
       AIGW_KAFKA_BROKERS: ${AIGW_KAFKA_BROKERS:-kafka:9092}
@@ -156,7 +159,7 @@ services:
       - ../../go-voy/configs/docker-bootstrap.yaml:/etc/govoy/bootstrap.yaml:ro
       - ca_data:/var/run/secrets/aigw/ca-root-cert:ro
       - govoy_outbox:/var/lib/govoy/outbox
-    ports: ["10080:10080", "10443:10443", "9901:9901", "15020:15020", "15021:15021"]
+    ports: ["${AIGW_HTTP_PORT:-10080}:${AIGW_HTTP_PORT:-10080}", "${AIGW_HTTPS_PORT:-10443}:${AIGW_HTTPS_PORT:-10443}", "9901:9901", "15020:15020", "15021:15021"]
 
 volumes:
   pg_cp_data:

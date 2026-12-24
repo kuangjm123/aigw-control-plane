@@ -60,14 +60,14 @@ export function createProvidersTab({ onRefreshBootstrap }) {
           </div>
           <div class="form-item"><label for="provAPIKey">上游 API Key 明文（留空保留现有密钥）</label><input id="provAPIKey" type="password" placeholder="sk-... (AES-256-GCM 加密存储)" /></div>
           <div class="form-item"><label for="provExistingSecret">或绑定本作用域已有密钥</label><select id="provExistingSecret"><option value="">自动创建/使用默认密钥</option></select></div>
-          <div class="form-item span-2"><label for="provModels">支持模型列表（逗号或换行分隔，支持自动拉取勾选）</label><input id="provModels" type="text" value="deepseek-chat, deepseek-reasoner" placeholder="deepseek-chat, deepseek-reasoner" /></div>
+          <div class="form-item span-2"><label for="provModels">支持模型列表（逗号或换行分隔，支持自动拉取勾选）</label><input id="provModels" type="text" value="" placeholder="" /></div>
         </div>
 
         <details class="adv-probe">
           <summary>高级探测选项（自定义 Models URL / 指定探测模型 / TLS）</summary>
           <div class="form-grid">
             <div class="form-item"><label for="provModelsURL">自定义 Models URL（留空自动推导）</label><input id="provModelsURL" type="text" placeholder="如 https://proxy.example.com/api/v1/models" /></div>
-            <div class="form-item"><label for="provDetectModel">单次探测模型（留空自动挑选）</label><input id="provDetectModel" type="text" placeholder="如 gpt-4o-mini / deepseek-chat" /></div>
+            <div class="form-item"><label for="provDetectModel">单次探测模型（留空自动挑选）</label><input id="provDetectModel" type="text" placeholder="" /></div>
             <div class="form-item">
               <span class="field-help">自签名证书环境选项</span>
               <label class="checkbox-label"><input type="checkbox" id="provInsecureTLS" /> 探测时跳过自签名 TLS 校验</label>

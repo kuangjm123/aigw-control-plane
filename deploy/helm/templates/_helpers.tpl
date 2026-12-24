@@ -47,3 +47,23 @@ Control plane Service name and FQDN (Higress-style DNS & port concatenation).
 {{- define "aigw.gatewayServiceName" -}}
 {{- printf "%s-gateway" (include "aigw.fullname" .) -}}
 {{- end -}}
+
+{{- define "aigw.gatewayContainerHTTPPort" -}}
+{{- if and .Values.gateway.container (gt (int .Values.gateway.container.httpPort) 0) -}}
+{{- .Values.gateway.container.httpPort -}}
+{{- else -}}
+{{- .Values.gateway.service.httpPort -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "aigw.gatewayContainerHTTPSPort" -}}
+{{- if and .Values.gateway.container (gt (int .Values.gateway.container.httpsPort) 0) -}}
+{{- .Values.gateway.container.httpsPort -}}
+{{- else -}}
+{{- .Values.gateway.service.httpsPort -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "aigw.gatewayInternalURL" -}}
+{{- printf "http://%s.%s.svc.%s:%v" (include "aigw.gatewayServiceName" .) .Release.Namespace (.Values.global.clusterDomain | default "cluster.local") .Values.gateway.service.httpPort -}}
+{{- end -}}

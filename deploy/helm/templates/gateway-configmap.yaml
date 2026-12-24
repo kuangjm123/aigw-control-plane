@@ -140,7 +140,7 @@ data:
     static_resources:
       listeners:
         - name: ai_ingress_http
-          address: 0.0.0.0:{{ .Values.gateway.service.httpPort }}
+          address: 0.0.0.0:{{ include "aigw.gatewayContainerHTTPPort" . }}
           max_concurrent_connections: 4096
           filter_chains:
             - name: default

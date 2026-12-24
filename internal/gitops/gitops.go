@@ -59,6 +59,7 @@ type ParsedBundle struct {
 	RateLimits []domain.RateLimitPolicy
 	Quotas     []domain.QuotaPolicy
 	Routes     []domain.RouteConfig
+	Listeners  []domain.Listener
 	NodeGrants []domain.NodeGrant
 }
 
@@ -172,6 +173,16 @@ func Parse(raw []byte, sourceRef string) (*ParsedBundle, error) {
 			rc.SourceRef = sourceRef
 			out.Routes = append(out.Routes, rc)
 
+		case "AiListener":
+			var l domain.Listener
+			if err := m.Spec.Decode(&l); err != nil {
+				return nil, fmt.Errorf("AiListener %q: %w", m.Metadata.Name, err)
+			}
+			l.Name = m.Metadata.Name
+			l.Source = "GITOPS_YAML"
+			l.SourceRef = sourceRef
+			out.Listeners = append(out.Listeners, l)
+
 		case "AiNodeGrant":
 			var g domain.NodeGrant
 			if err := m.Spec.Decode(&g); err != nil {
@@ -244,12 +255,26 @@ func (e *Engine) Plan(ctx context.Context, raw []byte, prune bool, sourceRef str
 		addSeen("AiRoute", rc.Name)
 		res.Items = append(res.Items, PlanItem{Kind: "AiRoute", Name: rc.Name, Action: diffPresence(hasRoute(cur.RouteConfigs, rc.Name))})
 	}
+	for _, l := range parsed.Listeners {
+		if err := e.val.ValidateListener(ctx, l); err != nil {
+			return nil, fmt.Errorf("AiListener %q: %w", l.Name, err)
+		}
+		addSeen("AiListener", l.Name)
+		res.Items = append(res.Items, PlanItem{Kind: "AiListener", Name: l.Name, Action: diffPresence(hasListener(cur.Listeners, l.Name))})
+	}
 	for _, g := range parsed.NodeGrants {
 		addSeen("AiNodeGrant", g.GrantID)
 		res.Items = append(res.Items, PlanItem{Kind: "AiNodeGrant", Name: g.GrantID, Action: diffPresence(hasGrant(cur.NodeGrants, g.GrantID))})
 	}
 
 	if prune {
+		for _, l := range cur.Listeners {
+			if matchPrune(l.Source, l.SourceRef, sourceRef) {
+				if _, ok := seen["AiListener:"+l.Name]; !ok {
+					res.Items = append(res.Items, PlanItem{Kind: "AiListener", Name: l.Name, Action: ActionDelete})
+				}
+			}
+		}
 		for _, rc := range cur.RouteConfigs {
 			if matchPrune(rc.Source, rc.SourceRef, sourceRef) {
 				if _, ok := seen["AiRoute:"+rc.Name]; !ok {
@@ -365,6 +390,14 @@ func (e *Engine) Apply(ctx context.Context, raw []byte, prune bool, sourceRef, a
 			return nil, err
 		}
 	}
+	for _, l := range parsed.Listeners {
+		if err := e.val.ValidateListener(ctx, l); err != nil {
+			return nil, fmt.Errorf("AiListener %q: %w", l.Name, err)
+		}
+		if _, err := e.store.UpsertListener(ctx, l, actor); err != nil {
+			return nil, err
+		}
+	}
 	for _, g := range parsed.NodeGrants {
 		if _, err := e.store.UpsertNodeGrant(ctx, g, actor); err != nil {
 			return nil, err
@@ -377,6 +410,8 @@ func (e *Engine) Apply(ctx context.Context, raw []byte, prune bool, sourceRef, a
 				continue
 			}
 			switch item.Kind {
+			case "AiListener":
+				_ = e.store.DeleteListener(ctx, item.Name, actor)
 			case "AiRoute":
 				_ = e.store.DeleteRouteConfig(ctx, item.Name, actor)
 			case "AiFallbackPolicy":
@@ -455,6 +490,11 @@ func (e *Engine) Export(ctx context.Context) ([]byte, error) {
 			return nil, err
 		}
 	}
+	for _, l := range b.Listeners {
+		if err := appendDoc("AiListener", l.Name, l); err != nil {
+			return nil, err
+		}
+	}
 	for _, g := range b.NodeGrants {
 		if err := appendDoc("AiNodeGrant", g.GrantID, g); err != nil {
 			return nil, err
@@ -523,6 +563,14 @@ func hasFB(items []domain.FallbackPolicy, name string) bool {
 	return false
 }
 func hasRoute(items []domain.RouteConfig, name string) bool {
+	for _, x := range items {
+		if x.Name == name {
+			return true
+		}
+	}
+	return false
+}
+func hasListener(items []domain.Listener, name string) bool {
 	for _, x := range items {
 		if x.Name == name {
 			return true

@@ -5,6 +5,36 @@ import { computeRoleFlags } from './format.js';
 const DP_BASE_KEY = 'aigw_dp_base';
 const THEME_KEY = 'aigw_theme';
 
+function normalizeDataPlaneBase(url) {
+  const clean = String(url || '').trim().replace(/\/+$/, '');
+  if (!clean) return '';
+  try {
+    const parsed = new URL(clean);
+    if (!parsed.pathname || parsed.pathname === '/') {
+      return clean + '/v1';
+    }
+  } catch {
+    // Keep non-standard string as-is
+  }
+  return clean;
+}
+
+export function resolveServerDataPlaneBase(sysCfg, loc = typeof window !== 'undefined' ? window.location : null) {
+  const pub = normalizeDataPlaneBase(sysCfg && sysCfg.public_data_plane_url);
+  if (pub) return pub;
+  const port = Number(sysCfg && sysCfg.data_plane_port) || 0;
+  if (port > 0 && port <= 65535) {
+    if (!loc) {
+      return port === 80 ? 'http://localhost/v1' : `http://localhost:${port}/v1`;
+    }
+    const proto = loc.protocol || 'http:';
+    const host = loc.hostname || 'localhost';
+    const omitPort = (proto === 'http:' && port === 80) || (proto === 'https:' && port === 443);
+    return omitPort ? `${proto}//${host}/v1` : `${proto}//${host}:${port}/v1`;
+  }
+  return defaultDPBase();
+}
+
 function defaultDPBase() {
   if (typeof window === 'undefined') return 'http://localhost:10080/v1';
   return `${window.location.protocol}//${window.location.hostname}:10080/v1`;
@@ -54,6 +84,18 @@ export function notify(topic = '*') {
 
 export function roleFlags() {
   return computeRoleFlags(state.me);
+}
+
+export function applyServerDataPlaneConfig(sysCfg, loc) {
+  if (!sysCfg) return false;
+  if (typeof localStorage !== 'undefined' && localStorage.getItem(DP_BASE_KEY)) {
+    return false;
+  }
+  const resolved = resolveServerDataPlaneBase(sysCfg, loc);
+  if (!resolved || resolved === state.dataPlaneBase) return false;
+  state.dataPlaneBase = resolved;
+  notify('dpBase');
+  return true;
 }
 
 export function setDataPlaneBase(url) {

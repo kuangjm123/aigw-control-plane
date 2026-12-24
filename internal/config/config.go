@@ -30,6 +30,7 @@ type Config struct {
 		UsageAddress          string `yaml:"usage_address"`
 		BillingAddress        string `yaml:"billing_address"`
 		DataPlaneURL          string `yaml:"data_plane_url"`
+		PublicDataPlaneURL    string `yaml:"public_data_plane_url"`
 		ChatDemoZip           string `yaml:"chat_demo_zip"`
 		SweepInterval         string `yaml:"sweep_interval"`
 		CompileDebounce       string `yaml:"compile_debounce"`
@@ -170,7 +171,9 @@ func (c *Config) ApplyDefaults() {
 	if c.Server.ADSAddress == "" {
 		c.Server.ADSAddress = "0.0.0.0:18010"
 	}
-	if c.Server.HTTPAddress == "" {
+	if envPort := strings.TrimSpace(os.Getenv("AIGW_CONSOLE_PORT")); envPort != "" {
+		c.Server.HTTPAddress = "0.0.0.0:" + envPort
+	} else if c.Server.HTTPAddress == "" {
 		c.Server.HTTPAddress = "0.0.0.0:18080"
 	}
 	if c.Server.UsageAddress == "" {
@@ -182,7 +185,14 @@ func (c *Config) ApplyDefaults() {
 	if envDP := strings.TrimSpace(os.Getenv("AIGW_DATA_PLANE_URL")); envDP != "" {
 		c.Server.DataPlaneURL = envDP
 	} else if c.Server.DataPlaneURL == "" {
-		c.Server.DataPlaneURL = "http://127.0.0.1:10080"
+		if envHTTPPort := strings.TrimSpace(os.Getenv("AIGW_HTTP_PORT")); envHTTPPort != "" {
+			c.Server.DataPlaneURL = "http://127.0.0.1:" + envHTTPPort
+		} else {
+			c.Server.DataPlaneURL = "http://127.0.0.1:10080"
+		}
+	}
+	if envPubDP := strings.TrimSpace(os.Getenv("AIGW_PUBLIC_DATA_PLANE_URL")); envPubDP != "" {
+		c.Server.PublicDataPlaneURL = envPubDP
 	}
 	if envZip := strings.TrimSpace(os.Getenv("AIGW_CHAT_DEMO_ZIP")); envZip != "" {
 		c.Server.ChatDemoZip = envZip

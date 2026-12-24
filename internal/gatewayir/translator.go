@@ -22,6 +22,7 @@ type GatewayIR struct {
 	RouteConfigName string
 	Clusters        []domain.Cluster
 	VirtualHosts    []domain.VirtualHost
+	Listeners       []domain.Listener
 	TLSSecrets      []string
 }
 
@@ -210,14 +211,59 @@ func (t *Translator) TranslateGatewayAPI(gateways []GatewaySpec, routes []HTTPRo
 	}
 	gwByName := make(map[string]GatewaySpec, len(gateways))
 	tlsSeen := make(map[string]struct{})
+	listenersByName := make(map[string]domain.Listener)
 	for _, gw := range gateways {
 		gwByName[gw.Name] = gw
-		for _, l := range gw.Listeners {
+		gwNS := gw.Namespace
+		if gwNS == "" {
+			gwNS = "default"
+		}
+		gwSrcRef := gwNS + "/" + gw.Name
+		for i, l := range gw.Listeners {
 			for _, sec := range l.TLSSecrets {
 				if _, ok := tlsSeen[sec]; !ok {
 					tlsSeen[sec] = struct{}{}
 					ir.TLSSecrets = append(ir.TLSSecrets, sec)
 				}
+			}
+			proto := strings.ToUpper(strings.TrimSpace(l.Protocol))
+			if proto == "" {
+				proto = "HTTP"
+			}
+			if proto != "HTTP" && proto != "HTTPS" {
+				continue
+			}
+			port := l.Port
+			if port == 0 {
+				if proto == "HTTPS" {
+					port = 443
+				} else {
+					port = 80
+				}
+			}
+			lName := l.Name
+			if lName == "" {
+				lName = fmt.Sprintf("l%d", i)
+			}
+			fullName := fmt.Sprintf("gw-%s-%s-%s", gwNS, gw.Name, lName)
+			var serverNames []string
+			if strings.TrimSpace(l.Hostname) != "" {
+				serverNames = []string{strings.TrimSpace(l.Hostname)}
+			}
+			var tlsSecret string
+			if len(l.TLSSecrets) > 0 {
+				tlsSecret = l.TLSSecrets[0]
+			}
+			listenersByName[fullName] = domain.Listener{
+				Name:            fullName,
+				Address:         "0.0.0.0",
+				Port:            port,
+				Protocol:        proto,
+				RouteConfigName: ir.RouteConfigName,
+				ServerNames:     serverNames,
+				TLSCertSecret:   tlsSecret,
+				Source:          "K8S_GATEWAY_API",
+				SourceRef:       gwSrcRef,
 			}
 		}
 	}
@@ -340,11 +386,21 @@ func (t *Translator) TranslateGatewayAPI(gateways []GatewaySpec, routes []HTTPRo
 
 	ir.Clusters = sortedClusters(clustersByName)
 	ir.VirtualHosts = sortedVHs(vhByHost)
+	ir.Listeners = sortedListeners(listenersByName)
 	sort.Strings(ir.TLSSecrets)
 	return ir, nil
 }
 
-// ApplyToStore commits translated Clusters and RouteConfig into store.ConfigStore.
+func sortedListeners(m map[string]domain.Listener) []domain.Listener {
+	out := make([]domain.Listener, 0, len(m))
+	for _, l := range m {
+		out = append(out, l)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// ApplyToStore commits translated Clusters, RouteConfig, and Listeners into store.ConfigStore.
 func (t *Translator) ApplyToStore(ctx context.Context, st store.ConfigStore, actor string, ir *GatewayIR) error {
 	if ir == nil {
 		return nil
@@ -362,6 +418,11 @@ func (t *Translator) ApplyToStore(ctx context.Context, st store.ConfigStore, act
 		}
 		if _, err := st.UpsertRouteConfig(ctx, rc, actor); err != nil {
 			return fmt.Errorf("upsert route config %q: %w", ir.RouteConfigName, err)
+		}
+	}
+	for _, l := range ir.Listeners {
+		if _, err := st.UpsertListener(ctx, l, actor); err != nil {
+			return fmt.Errorf("upsert listener %q: %w", l.Name, err)
 		}
 	}
 	return nil

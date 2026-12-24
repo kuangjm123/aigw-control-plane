@@ -29,6 +29,9 @@ var authAuditSchemaSQL string
 //go:embed migrations/003_vk_encrypted_token.sql
 var vkEncryptedTokenSchemaSQL string
 
+//go:embed migrations/004_listeners.sql
+var listenersSchemaSQL string
+
 const notifyChannel = "aigw_config_changed"
 
 // Store implements store.ConfigStore on PostgreSQL.
@@ -50,7 +53,10 @@ func (s *Store) InitSchema(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, authAuditSchemaSQL); err != nil {
 		return err
 	}
-	_, err := s.db.ExecContext(ctx, vkEncryptedTokenSchemaSQL)
+	if _, err := s.db.ExecContext(ctx, vkEncryptedTokenSchemaSQL); err != nil {
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, listenersSchemaSQL)
 	return err
 }
 
@@ -117,6 +123,7 @@ type pgSnapshotBundle struct {
 	RateLimitPolicies []domain.RateLimitPolicy `json:"rate_limit_policies"`
 	QuotaPolicies     []domain.QuotaPolicy     `json:"quota_policies"`
 	RouteConfigs      []domain.RouteConfig     `json:"route_configs"`
+	Listeners         []domain.Listener        `json:"listeners"`
 	NodeGrants        []domain.NodeGrant       `json:"node_grants"`
 }
 
@@ -160,6 +167,9 @@ func captureSnapshotJSONTx(ctx context.Context, tx *sql.Tx) ([]byte, error) {
 		return nil, err
 	}
 	if b.RouteConfigs, err = queryRoutes(ctx, tx); err != nil {
+		return nil, err
+	}
+	if b.Listeners, err = queryListeners(ctx, tx); err != nil {
 		return nil, err
 	}
 	if b.NodeGrants, err = queryNodeGrants(ctx, tx); err != nil {
@@ -296,6 +306,9 @@ func (s *Store) LoadFullBundle(ctx context.Context) (*domain.FullConfigBundle, e
 		return nil, qErr
 	}
 	if b.RouteConfigs, qErr = queryRoutes(ctx, tx); qErr != nil {
+		return nil, qErr
+	}
+	if b.Listeners, qErr = queryListeners(ctx, tx); qErr != nil {
 		return nil, qErr
 	}
 	if b.NodeGrants, qErr = queryNodeGrants(ctx, tx); qErr != nil {
@@ -1550,6 +1563,147 @@ func (s *Store) DeleteRouteConfig(ctx context.Context, name, actor string) error
 	return tx.Commit()
 }
 
+// --- Listeners ---
+
+func queryListeners(ctx context.Context, q queryable) ([]domain.Listener, error) {
+	rows, err := q.QueryContext(ctx, `
+		SELECT name, address, port, protocol, route_config_name, server_names,
+		       COALESCE(tls_cert_secret, ''), COALESCE(client_ca_secret, ''),
+		       require_client_cert, enable_ai_gateway, request_timeout_ms, idle_timeout_ms,
+		       max_concurrent_connections, source, source_ref, version, created_at, updated_at
+		FROM listeners ORDER BY name
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []domain.Listener
+	for rows.Next() {
+		var l domain.Listener
+		var port int32
+		var enableAI bool
+		if err := rows.Scan(&l.Name, &l.Address, &port, &l.Protocol, &l.RouteConfigName, (*pgTextArray)(&l.ServerNames),
+			&l.TLSCertSecret, &l.ClientCASecret, &l.RequireClientCert, &enableAI,
+			&l.RequestTimeoutMs, &l.IdleTimeoutMs, &l.MaxConcurrentConnections,
+			&l.Source, &l.SourceRef, &l.Version, &l.CreatedAt, &l.UpdatedAt); err != nil {
+			return nil, err
+		}
+		if port > 0 {
+			l.Port = uint32(port)
+		}
+		l.EnableAIGateway = &enableAI
+		out = append(out, l)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListListeners(ctx context.Context) ([]domain.Listener, error) {
+	return queryListeners(ctx, s.db)
+}
+
+func (s *Store) GetListener(ctx context.Context, name string) (*domain.Listener, error) {
+	var l domain.Listener
+	var port int32
+	var enableAI bool
+	err := s.db.QueryRowContext(ctx, `
+		SELECT name, address, port, protocol, route_config_name, server_names,
+		       COALESCE(tls_cert_secret, ''), COALESCE(client_ca_secret, ''),
+		       require_client_cert, enable_ai_gateway, request_timeout_ms, idle_timeout_ms,
+		       max_concurrent_connections, source, source_ref, version, created_at, updated_at
+		FROM listeners WHERE name = $1
+	`, name).Scan(&l.Name, &l.Address, &port, &l.Protocol, &l.RouteConfigName, (*pgTextArray)(&l.ServerNames),
+		&l.TLSCertSecret, &l.ClientCASecret, &l.RequireClientCert, &enableAI,
+		&l.RequestTimeoutMs, &l.IdleTimeoutMs, &l.MaxConcurrentConnections,
+		&l.Source, &l.SourceRef, &l.Version, &l.CreatedAt, &l.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, store.ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if port > 0 {
+		l.Port = uint32(port)
+	}
+	l.EnableAIGateway = &enableAI
+	return &l, nil
+}
+
+func (s *Store) UpsertListener(ctx context.Context, l domain.Listener, actor string) (*domain.Listener, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if l.Address == "" {
+		l.Address = "0.0.0.0"
+	}
+	if l.Protocol == "" {
+		l.Protocol = "HTTP"
+	}
+	if l.Source == "" {
+		l.Source = "UI_API"
+	}
+	enableAI := true
+	if l.EnableAIGateway != nil {
+		enableAI = *l.EnableAIGateway
+	}
+	l.EnableAIGateway = &enableAI
+	err = tx.QueryRowContext(ctx, `
+		INSERT INTO listeners (
+			name, address, port, protocol, route_config_name, server_names,
+			tls_cert_secret, client_ca_secret, require_client_cert, enable_ai_gateway,
+			request_timeout_ms, idle_timeout_ms, max_concurrent_connections, source, source_ref, version
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,1)
+		ON CONFLICT (name) DO UPDATE SET
+			address = EXCLUDED.address,
+			port = EXCLUDED.port,
+			protocol = EXCLUDED.protocol,
+			route_config_name = EXCLUDED.route_config_name,
+			server_names = EXCLUDED.server_names,
+			tls_cert_secret = EXCLUDED.tls_cert_secret,
+			client_ca_secret = EXCLUDED.client_ca_secret,
+			require_client_cert = EXCLUDED.require_client_cert,
+			enable_ai_gateway = EXCLUDED.enable_ai_gateway,
+			request_timeout_ms = EXCLUDED.request_timeout_ms,
+			idle_timeout_ms = EXCLUDED.idle_timeout_ms,
+			max_concurrent_connections = EXCLUDED.max_concurrent_connections,
+			source = EXCLUDED.source,
+			source_ref = EXCLUDED.source_ref,
+			version = listeners.version + 1,
+			updated_at = NOW()
+		RETURNING version, created_at, updated_at
+	`, l.Name, l.Address, int32(l.Port), l.Protocol, l.RouteConfigName, nonNilStrings(l.ServerNames),
+		nullableStr(l.TLSCertSecret), nullableStr(l.ClientCASecret), l.RequireClientCert, enableAI,
+		l.RequestTimeoutMs, l.IdleTimeoutMs, l.MaxConcurrentConnections, l.Source, l.SourceRef).
+		Scan(&l.Version, &l.CreatedAt, &l.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := bumpRevisionTx(ctx, tx, actor, l.Source, "upsert listener "+l.Name); err != nil {
+		return nil, err
+	}
+	return &l, tx.Commit()
+}
+
+func (s *Store) DeleteListener(ctx context.Context, name, actor string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx, `DELETE FROM listeners WHERE name = $1`, name)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return store.ErrNotFound
+	}
+	if _, err := bumpRevisionTx(ctx, tx, actor, "UI_API", "delete listener "+name); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // --- NodeGrants & SyncStatus ---
 
 func queryNodeGrants(ctx context.Context, q queryable) ([]domain.NodeGrant, error) {
@@ -1955,6 +2109,7 @@ func (s *Store) RollbackToRevision(ctx context.Context, revision int64, actor st
 
 	// Clear mutable config tables in FK-safe dependency order (preserving secrets, users, and secret-owned teams).
 	for _, tbl := range []string{
+		"listeners",
 		"route_configs",
 		"fallback_policies",
 		"provider_pools",
@@ -2074,6 +2229,23 @@ func (s *Store) RollbackToRevision(ctx context.Context, revision int64, actor st
 			INSERT INTO route_configs (name, virtual_hosts_json, source, source_ref, version)
 			VALUES ($1,$2::jsonb,$3,$4,$5)
 		`, rc.Name, string(vhJSON), defaultSource(rc.Source), rc.SourceRef, max(int64(1), rc.Version)); err != nil {
+			return 0, err
+		}
+	}
+	for _, l := range snap.Listeners {
+		enableAI := true
+		if l.EnableAIGateway != nil {
+			enableAI = *l.EnableAIGateway
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO listeners (
+				name, address, port, protocol, route_config_name, server_names,
+				tls_cert_secret, client_ca_secret, require_client_cert, enable_ai_gateway,
+				request_timeout_ms, idle_timeout_ms, max_concurrent_connections, source, source_ref, version
+			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+		`, l.Name, l.Address, int32(l.Port), l.Protocol, l.RouteConfigName, nonNilStrings(l.ServerNames),
+			nullableStr(l.TLSCertSecret), nullableStr(l.ClientCASecret), l.RequireClientCert, enableAI,
+			l.RequestTimeoutMs, l.IdleTimeoutMs, l.MaxConcurrentConnections, defaultSource(l.Source), l.SourceRef, max(int64(1), l.Version)); err != nil {
 			return 0, err
 		}
 	}

@@ -14,6 +14,12 @@ import {
   splitModelInput,
 } from '../static/js/core/format.js';
 import { getAccessibleTabs, resolveSafeTab } from '../static/js/core/router.js';
+import {
+  applyServerDataPlaneConfig,
+  resolveServerDataPlaneBase,
+  setDataPlaneBase,
+  state,
+} from '../static/js/core/store.js';
 import { api, clearTokens, getToken, setTokens } from '../static/js/core/api.js';
 import { renderModelBarChartSVG, renderTokenCompositionSVG } from '../static/js/ui/charts.js';
 import { writeWebChatCredentials } from '../static/js/tabs/webchat.js';
@@ -144,4 +150,38 @@ test('writeWebChatCredentials preserves /deepseek-chat/ localStorage and cookie 
   assert.equal(storage.get('aigw:chat-team'), 'team_ai');
   assert.ok(cookies.some((c) => c.startsWith('aigw_chat_team=team_ai')));
   assert.ok(cookies.some((c) => c.startsWith('aigw_chat_model=deepseek-chat')));
+});
+
+test('resolveServerDataPlaneBase and applyServerDataPlaneConfig honor server config without hardcoding 10080', () => {
+  assert.equal(
+    resolveServerDataPlaneBase({ public_data_plane_url: 'https://ai.example.com' }),
+    'https://ai.example.com/v1',
+  );
+  assert.equal(
+    resolveServerDataPlaneBase({ public_data_plane_url: 'https://ai.example.com/openai/v1/' }),
+    'https://ai.example.com/openai/v1',
+  );
+  assert.equal(
+    resolveServerDataPlaneBase({ data_plane_port: 8080 }, { protocol: 'http:', hostname: 'gw.internal' }),
+    'http://gw.internal:8080/v1',
+  );
+  assert.equal(
+    resolveServerDataPlaneBase({ data_plane_port: 443 }, { protocol: 'https:', hostname: 'ai.example.com' }),
+    'https://ai.example.com/v1',
+  );
+
+  const storage = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+    setItem: (k, v) => storage.set(k, String(v)),
+    removeItem: (k) => storage.delete(k),
+  };
+
+  assert.equal(applyServerDataPlaneConfig({ public_data_plane_url: 'https://gateway.prod.io' }), true);
+  assert.equal(state.dataPlaneBase, 'https://gateway.prod.io/v1');
+
+  // User manual override in localStorage takes precedence over server default.
+  setDataPlaneBase('http://127.0.0.1:19999/v1');
+  assert.equal(applyServerDataPlaneConfig({ public_data_plane_url: 'https://other.prod.io' }), false);
+  assert.equal(state.dataPlaneBase, 'http://127.0.0.1:19999/v1');
 });

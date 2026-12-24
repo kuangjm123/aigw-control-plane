@@ -425,6 +425,70 @@ func (v *Validator) ValidateRouteConfig(ctx context.Context, rc domain.RouteConf
 	return nil
 }
 
+// ValidateListener enforces listener naming, port bounds, protocol, TLS secret
+// references, and port collision safety before committing to storage.
+func (v *Validator) ValidateListener(ctx context.Context, l domain.Listener) error {
+	if strings.TrimSpace(l.Name) == "" {
+		return errors.New("listener: name is required")
+	}
+	if l.Port == 0 || l.Port > 65535 {
+		return fmt.Errorf("listener %q: port %d must be in 1..65535", l.Name, l.Port)
+	}
+	proto := strings.ToUpper(strings.TrimSpace(l.Protocol))
+	if proto == "" {
+		proto = "HTTP"
+	}
+	if proto != "HTTP" && proto != "HTTPS" {
+		return fmt.Errorf("listener %q: unsupported protocol %q (supported: HTTP, HTTPS)", l.Name, l.Protocol)
+	}
+	if strings.TrimSpace(l.RouteConfigName) == "" {
+		return fmt.Errorf("listener %q: route_config_name is required", l.Name)
+	}
+	if proto == "HTTPS" && strings.TrimSpace(l.TLSCertSecret) == "" {
+		return fmt.Errorf("listener %q: tls_cert_secret is required for HTTPS", l.Name)
+	}
+	if v.store != nil {
+		if l.TLSCertSecret != "" {
+			sec, err := v.store.GetSecret(ctx, l.TLSCertSecret)
+			if err != nil {
+				return fmt.Errorf("listener %q: tls_cert_secret %q not found", l.Name, l.TLSCertSecret)
+			}
+			if sec.Kind != domain.SecretKindTLSCertificate {
+				return fmt.Errorf("listener %q: tls_cert_secret %q must have kind TLS_CERTIFICATE", l.Name, l.TLSCertSecret)
+			}
+		}
+		if l.ClientCASecret != "" {
+			sec, err := v.store.GetSecret(ctx, l.ClientCASecret)
+			if err != nil {
+				return fmt.Errorf("listener %q: client_ca_secret %q not found", l.Name, l.ClientCASecret)
+			}
+			if sec.Kind != domain.SecretKindValidationContext {
+				return fmt.Errorf("listener %q: client_ca_secret %q must have kind VALIDATION_CONTEXT", l.Name, l.ClientCASecret)
+			}
+		}
+		existing, err := v.store.ListListeners(ctx)
+		if err == nil {
+			addr := l.Address
+			if addr == "" {
+				addr = "0.0.0.0"
+			}
+			for _, other := range existing {
+				if other.Name == l.Name {
+					continue
+				}
+				otherAddr := other.Address
+				if otherAddr == "" {
+					otherAddr = "0.0.0.0"
+				}
+				if otherAddr == addr && other.Port == l.Port {
+					return fmt.Errorf("listener %q: address %s:%d conflicts with existing listener %q", l.Name, addr, l.Port, other.Name)
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // CheckDeleteSecret ensures a secret is not referenced by any cluster, pool, or virtual key.
 func (v *Validator) CheckDeleteSecret(ctx context.Context, name string) error {
 	b, err := v.store.LoadFullBundle(ctx)
@@ -446,6 +510,11 @@ func (v *Validator) CheckDeleteSecret(ctx context.Context, name string) error {
 	for _, vk := range b.VirtualKeys {
 		if vk.VerifierSecretName == name {
 			return fmt.Errorf("%w: secret %q is referenced by virtual_key %q", store.ErrReferenced, name, vk.KeyID)
+		}
+	}
+	for _, l := range b.Listeners {
+		if l.TLSCertSecret == name || l.ClientCASecret == name {
+			return fmt.Errorf("%w: secret %q is referenced by listener %q", store.ErrReferenced, name, l.Name)
 		}
 	}
 	return nil

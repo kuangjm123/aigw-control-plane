@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -48,8 +49,10 @@ type Options struct {
 	AdminToken        string
 	AllowInsecureDev  bool
 	AllowRegistration *bool
-	K8sMode           bool
-	GatewayPods       *crd.GatewayPodStore // non-nil only in k8s mode
+	K8sMode            bool
+	GatewayPods        *crd.GatewayPodStore // non-nil only in k8s mode
+	DataPlaneURL       string
+	PublicDataPlaneURL string
 }
 
 // Server serves REST management endpoints and operational probes.
@@ -82,6 +85,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /metrics", s.handleMetrics)
 
 	// Authenticated /api/v1 endpoints
+	s.mux.HandleFunc("GET /api/v1/system/config", s.auth(s.handleSystemConfig))
 	s.mux.HandleFunc("GET /api/v1/teams", s.auth(s.handleListTeams))
 	s.mux.HandleFunc("PUT /api/v1/teams/{team_id}", s.auth(s.handlePutTeam))
 	s.mux.HandleFunc("DELETE /api/v1/teams/{team_id}", s.auth(s.handleDeleteTeam))
@@ -143,6 +147,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/routes", s.auth(s.handleListRoutes))
 	s.mux.HandleFunc("PUT /api/v1/routes/{name}", s.auth(s.handlePutRoute))
 	s.mux.HandleFunc("DELETE /api/v1/routes/{name}", s.auth(s.handleDeleteRoute))
+
+	s.mux.HandleFunc("GET /api/v1/listeners", s.auth(s.handleListListeners))
+	s.mux.HandleFunc("PUT /api/v1/listeners/{name}", s.auth(s.handlePutListener))
+	s.mux.HandleFunc("DELETE /api/v1/listeners/{name}", s.auth(s.handleDeleteListener))
 
 	s.mux.HandleFunc("GET /api/v1/node-grants", s.auth(s.handleListNodeGrants))
 	s.mux.HandleFunc("PUT /api/v1/node-grants/{grant_id}", s.auth(s.handlePutNodeGrant))
@@ -1288,6 +1296,64 @@ func (s *Server) handleDeleteRoute(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// --- Listeners (dynamic LDS) ---
+
+func (s *Server) handleListListeners(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requirePlatformAdmin(w, r); !ok {
+		return
+	}
+	items, err := s.opts.Store.ListListeners(r.Context())
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, items)
+}
+
+func (s *Server) handlePutListener(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requirePlatformAdmin(w, r); !ok {
+		return
+	}
+	var l domain.Listener
+	if err := decodeJSON(r, &l); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	l.Name = r.PathValue("name")
+	if l.Address == "" {
+		l.Address = "0.0.0.0"
+	}
+	if l.Protocol == "" {
+		l.Protocol = "HTTP"
+	} else {
+		l.Protocol = strings.ToUpper(strings.TrimSpace(l.Protocol))
+	}
+	if err := s.opts.Validator.ValidateListener(r.Context(), l); err != nil {
+		writeErr(w, http.StatusUnprocessableEntity, "validation_error", err.Error())
+		return
+	}
+	saved, err := s.opts.Store.UpsertListener(r.Context(), l, actorName(r))
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	s.recordAudit(r, "", "listener.upsert", "listener", l.Name, "SUCCESS")
+	writeJSON(w, http.StatusOK, saved)
+}
+
+func (s *Server) handleDeleteListener(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requirePlatformAdmin(w, r); !ok {
+		return
+	}
+	name := r.PathValue("name")
+	if err := s.opts.Store.DeleteListener(r.Context(), name, actorName(r)); err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	s.recordAudit(r, "", "listener.delete", "listener", name, "SUCCESS")
+	w.WriteHeader(http.StatusNoContent)
+}
+
 // --- NodeGrants, Nodes & Revisions ---
 
 func (s *Server) handleListNodeGrants(w http.ResponseWriter, r *http.Request) {
@@ -1543,6 +1609,61 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, principalFromReq(r))
+}
+
+func (s *Server) handleSystemConfig(w http.ResponseWriter, r *http.Request) {
+	pubURL := strings.TrimRight(strings.TrimSpace(s.opts.PublicDataPlaneURL), "/")
+	var listeners []domain.Listener
+	if s.opts.Store != nil {
+		if items, err := s.opts.Store.ListListeners(r.Context()); err == nil {
+			listeners = items
+		}
+	}
+	dpPort := extractURLPort(pubURL)
+	if dpPort == 0 {
+		for _, l := range listeners {
+			if strings.EqualFold(l.Protocol, "HTTP") && l.Port > 0 {
+				dpPort = int(l.Port)
+				break
+			}
+		}
+	}
+	if dpPort == 0 {
+		dpPort = extractURLPort(s.opts.DataPlaneURL)
+	}
+	if dpPort == 0 {
+		dpPort = 10080
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"public_data_plane_url": pubURL,
+		"data_plane_port":       dpPort,
+		"k8s_mode":              s.opts.K8sMode,
+		"listeners":             listeners,
+	})
+}
+
+func extractURLPort(raw string) int {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return 0
+	}
+	if p := u.Port(); p != "" {
+		if n, err := strconv.Atoi(p); err == nil && n > 0 && n <= 65535 {
+			return n
+		}
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return 80
+	case "https":
+		return 443
+	default:
+		return 0
+	}
 }
 
 func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
