@@ -19,6 +19,7 @@ import (
 
 	"go-voy/pkg/controlplane/ledger"
 	"go-voy/pkg/controlplane/pricing"
+	rgruntime "go-voy/pkg/routegroup/runtime"
 	"go-voy/pkg/stats"
 
 	"aigw-control-plane/internal/auth"
@@ -37,6 +38,7 @@ type Options struct {
 	Store             store.ConfigStore
 	Ledger            ledger.LedgerStore
 	Pricing           *pricing.Engine
+	TraceHub          *rgruntime.TraceRing
 	Stats             *stats.Registry
 	Validator         *validator.Validator
 	Keys              *crypto.MasterKeyRing
@@ -68,6 +70,9 @@ type Server struct {
 func NewServer(opts Options) *Server {
 	if opts.Pricing == nil {
 		opts.Pricing = pricing.NewEngine(nil)
+	}
+	if opts.TraceHub == nil {
+		opts.TraceHub = rgruntime.NewTraceRing(rgruntime.TraceKeep)
 	}
 	s := &Server{
 		opts:   opts,
@@ -193,6 +198,34 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/pricing/resolve", s.auth(s.handlePricingResolve))
 	s.mux.HandleFunc("GET /api/v1/pricing/overrides", s.auth(s.handleGetPricingOverrides))
 	s.mux.HandleFunc("PUT /api/v1/pricing/overrides", s.auth(s.handlePutPricingOverrides))
+
+	// Intelligent RouteGroups, Dry-Run, Live Trace SSE, Replay & Git History
+	s.mux.HandleFunc("GET /api/v1/route-groups/strategies", s.auth(s.handleListRouteStrategies))
+	s.mux.HandleFunc("GET /api/v1/route-groups/templates", s.auth(s.handleListRouteGroupTemplates))
+	s.mux.HandleFunc("POST /api/v1/route-groups/draft", s.auth(s.handleDraftRouteGroup))
+	s.mux.HandleFunc("POST /api/v1/route-groups/plan", s.auth(s.handlePlanRouteGroup))
+	s.mux.HandleFunc("GET /api/v1/route-groups/traces", s.auth(s.handleListRouteTraces))
+	s.mux.HandleFunc("GET /api/v1/route-groups/traces/stream", s.auth(s.handleStreamRouteTraces))
+	s.mux.HandleFunc("GET /api/v1/route-groups", s.auth(s.handleListRouteGroups))
+	s.mux.HandleFunc("POST /api/v1/route-groups", s.auth(s.handleUpsertPlatformRouteGroup))
+	s.mux.HandleFunc("GET /api/v1/route-groups/{id}", s.auth(s.handleGetPlatformRouteGroup))
+	s.mux.HandleFunc("PUT /api/v1/route-groups/{id}", s.auth(s.handleUpsertPlatformRouteGroup))
+	s.mux.HandleFunc("DELETE /api/v1/route-groups/{id}", s.auth(s.handleDeletePlatformRouteGroup))
+	s.mux.HandleFunc("POST /api/v1/route-groups/{id}/quick", s.auth(s.handleQuickUpdatePlatformRouteGroup))
+	s.mux.HandleFunc("POST /api/v1/route-groups/{id}/replay", s.auth(s.handleReplayPlatformRouteGroup))
+	s.mux.HandleFunc("GET /api/v1/route-groups/{id}/history", s.auth(s.handleListPlatformRouteGroupHistory))
+	s.mux.HandleFunc("GET /api/v1/route-groups/{id}/history/diff", s.auth(s.handleDiffPlatformRouteGroupHistory))
+	s.mux.HandleFunc("POST /api/v1/route-groups/{id}/history/{version}/rollback", s.auth(s.handleRollbackPlatformRouteGroup))
+
+	s.mux.HandleFunc("GET /api/v1/teams/{team_id}/route-groups", s.auth(s.handleListTeamRouteGroups))
+	s.mux.HandleFunc("POST /api/v1/teams/{team_id}/route-groups", s.auth(s.handleUpsertTeamRouteGroup))
+	s.mux.HandleFunc("PUT /api/v1/teams/{team_id}/route-groups/{id}", s.auth(s.handleUpsertTeamRouteGroup))
+	s.mux.HandleFunc("DELETE /api/v1/teams/{team_id}/route-groups/{id}", s.auth(s.handleDeleteTeamRouteGroup))
+	s.mux.HandleFunc("POST /api/v1/teams/{team_id}/route-groups/{id}/quick", s.auth(s.handleQuickUpdateTeamRouteGroup))
+	s.mux.HandleFunc("POST /api/v1/teams/{team_id}/route-groups/{id}/replay", s.auth(s.handleReplayTeamRouteGroup))
+	s.mux.HandleFunc("GET /api/v1/teams/{team_id}/route-groups/{id}/history", s.auth(s.handleListTeamRouteGroupHistory))
+	s.mux.HandleFunc("GET /api/v1/teams/{team_id}/route-groups/{id}/history/diff", s.auth(s.handleDiffTeamRouteGroupHistory))
+	s.mux.HandleFunc("POST /api/v1/teams/{team_id}/route-groups/{id}/history/{version}/rollback", s.auth(s.handleRollbackTeamRouteGroup))
 
 	// GitOps (C4)
 	s.mux.HandleFunc("POST /api/v1/gitops/plan", s.auth(s.handleGitOpsPlan))

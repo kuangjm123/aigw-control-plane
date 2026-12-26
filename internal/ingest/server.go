@@ -5,11 +5,13 @@ package ingest
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
 	"sync"
 
 	aigwv1 "go-voy/api/aigw/v1"
 	"go-voy/pkg/controlplane/ledger"
+	"go-voy/pkg/routegroup"
 	"go-voy/pkg/stats"
 
 	"aigw-control-plane/internal/domain"
@@ -27,8 +29,9 @@ type Server struct {
 	requireMTLS bool
 	conflicts   *stats.Counter
 
-	mu          sync.RWMutex
-	trustPolicy xds.TrustPolicy
+	mu           sync.RWMutex
+	trustPolicy  xds.TrustPolicy
+	onRouteTrace func(routegroup.RouteTrace)
 }
 
 // NewServer creates an ingest gRPC server backed by ledgerStore and optional cfgStore.
@@ -48,6 +51,14 @@ func NewServer(ledgerStore ledger.LedgerStore, cfgStore store.ConfigStore, requi
 func (s *Server) SetTrustPolicy(p xds.TrustPolicy) {
 	s.mu.Lock()
 	s.trustPolicy = p
+	s.mu.Unlock()
+}
+
+// SetRouteTraceObserver registers a callback invoked when an ingested UsageReport
+// carries a RouteGroup decision trace (used to fan out Live Trace SSE events).
+func (s *Server) SetRouteTraceObserver(fn func(routegroup.RouteTrace)) {
+	s.mu.Lock()
+	s.onRouteTrace = fn
 	s.mu.Unlock()
 }
 
@@ -138,6 +149,25 @@ func (s *Server) Report(ctx context.Context, batch *aigwv1.UsageBatch) (*aigwv1.
 				Retryable: true,
 			})
 			continue
+		}
+		if rawTrace := rep.GetRouteTraceJson(); rawTrace != "" {
+			var tr routegroup.RouteTrace
+			if json.Unmarshal([]byte(rawTrace), &tr) == nil && tr.GroupID != "" {
+				if tr.TraceID == "" {
+					tr.TraceID = rep.GetEventId()
+				}
+				if s.cfgStore != nil {
+					if seq, tErr := s.cfgStore.AppendRouteTrace(ctx, tr); tErr == nil && seq > 0 {
+						tr.Seq = seq
+					}
+				}
+				s.mu.RLock()
+				obs := s.onRouteTrace
+				s.mu.RUnlock()
+				if obs != nil {
+					obs(tr)
+				}
+			}
 		}
 		ack.Accepted++
 	}

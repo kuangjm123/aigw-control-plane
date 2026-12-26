@@ -6,6 +6,9 @@ package store
 import (
 	"context"
 	"errors"
+	"time"
+
+	"go-voy/pkg/routegroup"
 
 	"aigw-control-plane/internal/domain"
 )
@@ -86,6 +89,16 @@ type ConfigStore interface {
 	GetListener(ctx context.Context, name string) (*domain.Listener, error)
 	UpsertListener(ctx context.Context, l domain.Listener, actor string) (*domain.Listener, error)
 	DeleteListener(ctx context.Context, name, actor string) error
+
+	// RouteGroups, Git-style version history, and 7-day RouteTraces
+	ListRouteGroups(ctx context.Context, teamID string) ([]routegroup.Group, error)
+	GetRouteGroup(ctx context.Context, teamID, id string) (*routegroup.Group, error)
+	UpsertRouteGroup(ctx context.Context, g routegroup.Group, actor, summary string) (*routegroup.Group, error)
+	DeleteRouteGroup(ctx context.Context, teamID, id, actor string) error
+	ListRouteGroupHistory(ctx context.Context, teamID, id string, limit int) ([]routegroup.GroupVersion, error)
+	RollbackRouteGroup(ctx context.Context, teamID, id string, version int64, actor string) (*routegroup.Group, error)
+	AppendRouteTrace(ctx context.Context, tr routegroup.RouteTrace) (uint64, error)
+	ListRouteTraces(ctx context.Context, teamID, groupID string, since time.Time, limit int) ([]routegroup.RouteTrace, error)
 
 	// NodeGrants & NodeSyncStatus
 	ListNodeGrants(ctx context.Context) ([]domain.NodeGrant, error)

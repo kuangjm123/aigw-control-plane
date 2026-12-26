@@ -311,6 +311,9 @@ func (s *Store) LoadFullBundle(ctx context.Context) (*domain.FullConfigBundle, e
 	if b.Listeners, qErr = queryListeners(ctx, tx); qErr != nil {
 		return nil, qErr
 	}
+	if b.RouteGroups, qErr = queryRouteGroups(ctx, tx, ""); qErr != nil {
+		return nil, qErr
+	}
 	if b.NodeGrants, qErr = queryNodeGrants(ctx, tx); qErr != nil {
 		return nil, qErr
 	}

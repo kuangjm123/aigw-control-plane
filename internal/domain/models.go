@@ -2,7 +2,11 @@
 // secret metadata, node authorization, and sync status models.
 package domain
 
-import "time"
+import (
+	"time"
+
+	"go-voy/pkg/routegroup"
+)
 
 // SecretKind enumerates supported SDS secret types.
 type SecretKind string
@@ -446,5 +450,6 @@ type FullConfigBundle struct {
 	QuotaPolicies     []QuotaPolicy
 	RouteConfigs      []RouteConfig
 	Listeners         []Listener
+	RouteGroups       []routegroup.Group
 	NodeGrants        []NodeGrant
 }

@@ -75,6 +75,8 @@ const PATHS = {
     '<path d="M22 12h-4l-3 9L9 3l-3 9H2"/>',
   layers:
     '<polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/>',
+  gitBranch:
+    '<line x1="6" x2="6" y1="3" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/>',
 };
 
 export function icon(name, cls = '') {

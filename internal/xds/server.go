@@ -37,6 +37,7 @@ var pushOrder = []string{
 	string(xds.QuotaPolicyType),
 	string(xds.ProviderPoolType),
 	string(xds.FallbackPolicyType),
+	string(xds.RouteGroupType),
 	string(xds.VirtualKeyType),
 	string(xds.RouteType),
 	string(xds.ListenerType),

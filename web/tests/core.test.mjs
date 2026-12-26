@@ -44,7 +44,8 @@ test('computeRoleFlags and RBAC tab access gates', () => {
   assert.equal(adminFlags.isAdmin, true);
   assert.equal(adminFlags.canManageMembers, true);
   assert.equal(canAccessRoleGate('admin', adminFlags), true);
-  assert.equal(getAccessibleTabs(adminFlags).length, 13);
+  assert.equal(getAccessibleTabs(adminFlags).length, 14);
+  assert.equal(getAccessibleTabs(adminFlags).some((t) => t.id === 'routing'), true);
 
   const memberFlags = computeRoleFlags({ is_platform_admin: false, team_roles: { t1: 'ROLE_MEMBER' } });
   assert.equal(memberFlags.isAdmin, false);

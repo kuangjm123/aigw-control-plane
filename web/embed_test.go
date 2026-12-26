@@ -70,6 +70,8 @@ func TestHandlerEmbeddedAssetsAndMIMETypes(t *testing.T) {
 		{"/js/tabs/playground.js", "application/javascript"},
 		{"/js/tabs/providers.js", "application/javascript"},
 		{"/js/tabs/providers-probe.js", "application/javascript"},
+		{"/js/tabs/routing.js", "application/javascript"},
+		{"/js/tabs/routing-observability.js", "application/javascript"},
 		{"/js/tabs/teams.js", "application/javascript"},
 		{"/js/tabs/teams-batch.js", "application/javascript"},
 		{"/js/tabs/usage.js", "application/javascript"},

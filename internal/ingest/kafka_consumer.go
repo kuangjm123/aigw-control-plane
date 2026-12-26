@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -24,6 +25,7 @@ import (
 	"aigw-control-plane/internal/store"
 	aigwv1 "go-voy/api/aigw/v1"
 	"go-voy/pkg/controlplane/ledger"
+	"go-voy/pkg/routegroup"
 	"go-voy/pkg/stats"
 )
 
@@ -54,10 +56,19 @@ type KafkaRunner struct {
 	billingRetry    *stats.Counter
 	conflicts       *stats.Counter
 
-	healthy atomic.Bool
-	wg      sync.WaitGroup
-	cancel  context.CancelFunc
-	closed  atomic.Bool
+	healthy      atomic.Bool
+	wg           sync.WaitGroup
+	cancel       context.CancelFunc
+	closed       atomic.Bool
+	obsMu        sync.RWMutex
+	onRouteTrace func(routegroup.RouteTrace)
+}
+
+// SetRouteTraceObserver registers a callback for ingested RouteGroup decision traces.
+func (r *KafkaRunner) SetRouteTraceObserver(fn func(routegroup.RouteTrace)) {
+	r.obsMu.Lock()
+	r.onRouteTrace = fn
+	r.obsMu.Unlock()
 }
 
 // NewKafkaRunner initializes Kafka consumer groups and DLQ producer and fails
@@ -362,6 +373,25 @@ func (r *KafkaRunner) processUsageRecord(ctx context.Context, rec *kgo.Record) r
 	}
 	if _, err := r.ledger.SaveUsageReport(ctx, &rep); err != nil {
 		return recordResult{outcome: outcomeRetryable, err: err}
+	}
+	if rawTrace := rep.GetRouteTraceJson(); rawTrace != "" {
+		var tr routegroup.RouteTrace
+		if json.Unmarshal([]byte(rawTrace), &tr) == nil && tr.GroupID != "" {
+			if tr.TraceID == "" {
+				tr.TraceID = rep.GetEventId()
+			}
+			if r.cfgStore != nil {
+				if seq, tErr := r.cfgStore.AppendRouteTrace(ctx, tr); tErr == nil && seq > 0 {
+					tr.Seq = seq
+				}
+			}
+			r.obsMu.RLock()
+			obs := r.onRouteTrace
+			r.obsMu.RUnlock()
+			if obs != nil {
+				obs(tr)
+			}
+		}
 	}
 	return recordResult{outcome: outcomeAccepted}
 }

@@ -46,6 +46,14 @@ export const TAB_REGISTRY = [
     gate: 'team_admin',
   },
   {
+    id: 'routing',
+    group: '工作台',
+    label: '智能路由组',
+    desc: '多策略调度、规则分流、缓存亲和、实时去向预览、Live Trace 与版本回滚',
+    icon: 'gitBranch',
+    gate: 'team_admin',
+  },
+  {
     id: 'teams',
     group: '工作台',
     label: '团队 & VirtualKey',

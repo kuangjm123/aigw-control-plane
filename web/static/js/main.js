@@ -23,6 +23,7 @@ import { createOverviewTab } from './tabs/overview.js';
 import { createPlaygroundTab } from './tabs/playground.js';
 import { createPricingTab } from './tabs/pricing.js';
 import { createProvidersTab } from './tabs/providers.js';
+import { createRoutingTab } from './tabs/routing.js';
 import { createTeamsTab } from './tabs/teams.js';
 import { createUsageTab } from './tabs/usage.js';
 import { createUsersTab } from './tabs/users.js';
@@ -117,6 +118,7 @@ function createTabInstances() {
     webchat: createWebChatTab(ctx),
     playground: createPlaygroundTab(ctx),
     providers: createProvidersTab(ctx),
+    routing: createRoutingTab(ctx),
     teams: createTeamsTab(ctx),
     usage: createUsageTab(ctx),
     audit: createAuditTab(ctx),

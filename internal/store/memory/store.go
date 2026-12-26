@@ -10,6 +10,8 @@ import (
 	"sync"
 	"time"
 
+	"go-voy/pkg/routegroup"
+
 	"aigw-control-plane/internal/domain"
 	"aigw-control-plane/internal/store"
 )
@@ -31,6 +33,10 @@ type Store struct {
 	quotas      map[string]domain.QuotaPolicy
 	routes      map[string]domain.RouteConfig
 	listeners   map[string]domain.Listener
+	routeGroups map[string]routegroup.Group
+	rgHistory   map[string][]routegroup.GroupVersion
+	routeTraces []routegroup.RouteTrace
+	traceSeq    uint64
 	nodeGrants  map[string]domain.NodeGrant
 	nodeSync    map[string]domain.NodeSyncStatus
 	users       map[string]domain.CPUser
@@ -55,6 +61,8 @@ func New() *Store {
 		quotas:      make(map[string]domain.QuotaPolicy),
 		routes:      make(map[string]domain.RouteConfig),
 		listeners:   make(map[string]domain.Listener),
+		routeGroups: make(map[string]routegroup.Group),
+		rgHistory:   make(map[string][]routegroup.GroupVersion),
 		nodeGrants:  make(map[string]domain.NodeGrant),
 		nodeSync:    make(map[string]domain.NodeSyncStatus),
 		users:       make(map[string]domain.CPUser),
@@ -157,6 +165,9 @@ func (s *Store) snapshotBundleLocked(rev int64) *domain.FullConfigBundle {
 	}
 	for _, l := range s.listeners {
 		b.Listeners = append(b.Listeners, cloneListener(l))
+	}
+	for _, rg := range s.routeGroups {
+		b.RouteGroups = append(b.RouteGroups, rg.Clone())
 	}
 	for _, g := range s.nodeGrants {
 		cp := g
@@ -1181,6 +1192,10 @@ func (s *Store) RollbackToRevision(_ context.Context, revision int64, actor stri
 	s.listeners = make(map[string]domain.Listener, len(snap.Listeners))
 	for _, l := range snap.Listeners {
 		s.listeners[l.Name] = cloneListener(l)
+	}
+	s.routeGroups = make(map[string]routegroup.Group, len(snap.RouteGroups))
+	for _, rg := range snap.RouteGroups {
+		s.routeGroups[routeGroupKey(rg.TeamID, rg.ID)] = rg.Clone()
 	}
 	s.nodeGrants = make(map[string]domain.NodeGrant, len(snap.NodeGrants))
 	for _, g := range snap.NodeGrants {

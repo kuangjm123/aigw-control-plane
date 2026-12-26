@@ -6,6 +6,7 @@ package compiler
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"sort"
@@ -340,6 +341,34 @@ func (c *Compiler) CompileForNode(nodeID string, grant *domain.NodeGrant, bundle
 		ldsResources[l.Name] = anyMsg
 	}
 
+	// 6c. RouteGroups: filter team-scoped groups by NodeGrant.AllowedTeams.
+	rgResources := make(map[string]*anypb.Any)
+	for _, rg := range bundle.RouteGroups {
+		if rg.TeamID != "" && grant != nil && len(grant.AllowedTeams) > 0 && !slices.Contains(grant.AllowedTeams, rg.TeamID) {
+			continue
+		}
+		resName := "rg/" + rg.ID
+		if rg.TeamID != "" {
+			resName = "rg/" + rg.TeamID + "/" + rg.ID
+		}
+		specBytes, err := json.Marshal(rg)
+		if err != nil {
+			return nil, fmt.Errorf("marshal route_group %q: %w", resName, err)
+		}
+		pbRG := &aigwv1.RouteGroupConfig{
+			Name:     resName,
+			Id:       rg.ID,
+			TeamId:   rg.TeamID,
+			SpecJson: string(specBytes),
+			Version:  rg.Version,
+		}
+		anyMsg, err := marshalDeterministicAny(pbRG)
+		if err != nil {
+			return nil, err
+		}
+		rgResources[resName] = anyMsg
+	}
+
 	// 7. SDS Secrets: decrypt in-memory only for allowedSecrets referenced by this node.
 	sdsResources := make(map[string]*anypb.Any)
 	for _, meta := range bundle.Secrets {
@@ -379,6 +408,7 @@ func (c *Compiler) CompileForNode(nodeID string, grant *domain.NodeGrant, bundle
 			string(xds.QuotaPolicyType):     makeTypedSet(string(xds.QuotaPolicyType), true, quotaResources),
 			string(xds.ProviderPoolType):    makeTypedSet(string(xds.ProviderPoolType), true, poolResources),
 			string(xds.FallbackPolicyType):  makeTypedSet(string(xds.FallbackPolicyType), true, fbResources),
+			string(xds.RouteGroupType):      makeTypedSet(string(xds.RouteGroupType), true, rgResources),
 			string(xds.VirtualKeyType):      makeTypedSet(string(xds.VirtualKeyType), true, vkResources),
 			string(xds.RouteType):           makeTypedSet(string(xds.RouteType), false, rdsResources),
 			string(xds.ListenerType):        makeTypedSet(string(xds.ListenerType), true, ldsResources),
