@@ -84,6 +84,7 @@ func TestTelemetryPricingAPIsAndTokenScopes(t *testing.T) {
 		CachedInputTokens: 500,
 		TokenUsageSource:  aigwv1.TokenUsageSource_TOKEN_USAGE_UPSTREAM,
 		PricingVersion:    "v1",
+		UserPrompt:        "请帮我总结今天的系统运行报告",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -112,7 +113,7 @@ func TestTelemetryPricingAPIsAndTokenScopes(t *testing.T) {
 
 	var logs []ledger.UsageLogRecord
 	mustStatusOut(t, ts.URL, aliceTok, http.MethodGet, "/api/v1/usage/logs?team_id=team_a", nil, http.StatusOK, &logs)
-	if len(logs) != 1 || logs[0].EventID != "ev-1" {
+	if len(logs) != 1 || logs[0].EventID != "ev-1" || logs[0].UserPrompt != "请帮我总结今天的系统运行报告" {
 		t.Fatalf("unexpected usage logs: %+v", logs)
 	}
 

@@ -5,6 +5,8 @@ import { esc, formatDuration, formatNumber, formatSpendMicros, formatTimestamp }
 import { roleFlags, state } from '../core/store.js';
 import { renderModelBarChartSVG, renderTokenCompositionSVG } from '../ui/charts.js';
 import { icon } from '../ui/icons.js';
+import { showContentModal } from '../ui/modal.js';
+import { copyText } from '../ui/toast.js';
 
 export function createUsageTab() {
   let rootEl = null;
@@ -69,7 +71,7 @@ export function createUsageTab() {
           <div class="search-box">
             ${icon('search', 'icon-sm')}
             <label for="usageLogSearch" class="sr-only">筛选调用明细</label>
-            <input id="usageLogSearch" type="search" placeholder="筛选团队、Key、模型或状态码..." />
+            <input id="usageLogSearch" type="search" placeholder="筛选团队、Key、模型、Prompt 或状态码..." />
           </div>
         </div>
         <div class="table-wrap">
@@ -79,6 +81,7 @@ export function createUsageTab() {
                 <th>时间</th>
                 <th>团队 / Key</th>
                 <th>模型 (请求 → 上游)</th>
+                <th>用户 Prompt</th>
                 <th>状态</th>
                 <th>总耗时 / TTFT</th>
                 <th>Prompt / Comp (Cache / Reason)</th>
@@ -124,7 +127,16 @@ export function createUsageTab() {
         load();
         return;
       }
-      if (e.target.closest('[data-usage-action="refresh"]')) load();
+      if (e.target.closest('[data-usage-action="refresh"]')) {
+        load();
+        return;
+      }
+      const pBtn = e.target.closest('[data-usage-prompt-id]');
+      if (pBtn) {
+        const evID = pBtn.dataset.usagePromptId;
+        const item = logs.find((x) => x.event_id === evID);
+        if (item) openPromptModal(item);
+      }
     });
 
     el.querySelector('#usageLogSearch').addEventListener('input', (e) => {
@@ -133,11 +145,36 @@ export function createUsageTab() {
     });
   }
 
+  function openPromptModal(u) {
+    const ok = u.response_code >= 200 && u.response_code < 300;
+    const bodyHTML = `
+      <div class="usage-prompt-meta">
+        <span><strong>时间：</strong>${esc(formatTimestamp(u.occurred_at))}</span>
+        <span><strong>团队 / Key：</strong>${esc(u.team_id || '-')} / <code>${esc(u.virtual_key_id || '-')}</code></span>
+        <span><strong>模型：</strong><code>${esc(u.requested_model || '-')}</code> → <code>${esc(u.upstream_model || '-')}</code></span>
+        <span><strong>状态：</strong><span class="badge ${ok ? 'ok' : 'err'}">${u.response_code} ${esc(u.failure_reason || '')}</span></span>
+        <span><strong>Tokens：</strong>${formatNumber(u.prompt_tokens)} / ${formatNumber(u.completion_tokens)}</span>
+      </div>
+      <div class="usage-prompt-toolbar">
+        <span class="muted">用户输入 Prompt</span>
+        <button type="button" class="btn btn-secondary btn-sm" id="btnCopyUsagePrompt">
+          ${icon('copy', 'icon-sm')} 复制 Prompt
+        </button>
+      </div>
+      <pre class="usage-prompt-full">${esc(u.user_prompt || '')}</pre>
+    `;
+    showContentModal({ title: '用户 Prompt 详情', bodyHTML, large: true });
+    const copyBtn = document.getElementById('btnCopyUsagePrompt');
+    if (copyBtn) {
+      copyBtn.addEventListener('click', () => copyText(u.user_prompt || '', '用户 Prompt', copyBtn));
+    }
+  }
+
   function renderLogs() {
     if (!rootEl) return;
     const filtered = logs.filter((u) => {
       if (!search) return true;
-      return `${u.team_id} ${u.virtual_key_id} ${u.requested_model} ${u.upstream_model} ${u.response_code}`
+      return `${u.team_id} ${u.virtual_key_id} ${u.requested_model} ${u.upstream_model} ${u.user_prompt || ''} ${u.response_code}`
         .toLowerCase()
         .includes(search);
     });
@@ -150,10 +187,15 @@ export function createUsageTab() {
             u.estimated_cost_micros > 0
               ? `<span class="num">${esc(formatSpendMicros(u.estimated_cost_micros))}</span> <span class="badge neutral">${esc(u.pricing_source || 'auto')}</span>`
               : '<span class="muted">-</span>';
+          const promptText = (u.user_prompt || '').trim();
+          const promptCell = promptText
+            ? `<button type="button" class="usage-prompt-btn" data-usage-prompt-id="${esc(u.event_id)}" title="${esc(promptText)}">${esc(promptText)}</button>`
+            : '<span class="muted">-</span>';
           return `<tr>
             <td class="num">${esc(formatTimestamp(u.occurred_at))}</td>
             <td>${esc(u.team_id || '-')} / <code>${esc(u.virtual_key_id || '-')}</code></td>
             <td><code>${esc(u.requested_model || '-')}</code> → <code>${esc(u.upstream_model || '-')}</code></td>
+            <td class="usage-prompt-cell">${promptCell}</td>
             <td><span class="badge ${ok ? 'ok' : 'err'}">${u.response_code} ${esc(u.failure_reason || '')}</span></td>
             <td class="num">${esc(formatDuration(u.duration_ms))} / ${esc(formatDuration(u.ttft_ms))}</td>
             <td class="num">${formatNumber(u.prompt_tokens)} / ${formatNumber(u.completion_tokens)} <span class="muted">(${formatNumber(u.cached_input_tokens)} / ${formatNumber(u.reasoning_tokens)})</span></td>
@@ -161,7 +203,7 @@ export function createUsageTab() {
             <td><span class="badge neutral">${u.streamed ? 'SSE' : 'JSON'}</span></td>
           </tr>`;
         })
-        .join('') || '<tr><td colspan="8"><div class="empty-state"><div class="empty-state-title">暂无调用记录</div></div></td></tr>';
+        .join('') || '<tr><td colspan="9"><div class="empty-state"><div class="empty-state-title">暂无调用记录</div></div></td></tr>';
   }
 
   function renderLedger() {
