@@ -24,6 +24,7 @@ import (
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/keepalive"
 
 	"aigw-control-plane/internal/adminapi"
 	"aigw-control-plane/internal/auth"
@@ -333,7 +334,21 @@ func (a *controlPlaneApp) startADS(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("listen ads %s: %w", a.cfg.Server.ADSAddress, err)
 	}
-	adsGRPCSrv := grpc.NewServer(a.grpcOpts...)
+	adsOpts := append([]grpc.ServerOption{
+		grpc.MaxRecvMsgSize(128 * 1024 * 1024),
+		grpc.MaxSendMsgSize(128 * 1024 * 1024),
+		grpc.KeepaliveParams(keepalive.ServerParameters{
+			Time:                  30 * time.Second,
+			Timeout:               10 * time.Second,
+			MaxConnectionAge:      30 * time.Minute,
+			MaxConnectionAgeGrace: 10 * time.Second,
+		}),
+		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
+			MinTime:             15 * time.Second,
+			PermitWithoutStream: true,
+		}),
+	}, a.grpcOpts...)
+	adsGRPCSrv := grpc.NewServer(adsOpts...)
 	discoveryv3.RegisterAggregatedDiscoveryServiceServer(adsGRPCSrv, a.xdsSrv)
 
 	go a.xdsSrv.RunSyncLoop(ctx, a.changesCh, a.cfg.CompileDebounceDuration(), a.cfg.ReconcilePollDuration())
@@ -342,7 +357,10 @@ func (a *controlPlaneApp) startADS(ctx context.Context) error {
 			log.Printf("ads server stopped: %v", err)
 		}
 	}()
-	a.addServerStop(grpcStopFunc("ads", adsGRPCSrv))
+	a.addServerStop(func(stopCtx context.Context) {
+		a.xdsSrv.Close()
+		grpcStopFunc("ads", adsGRPCSrv)(stopCtx)
+	})
 	return nil
 }
 

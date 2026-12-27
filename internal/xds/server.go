@@ -1,24 +1,25 @@
-// Package xds implements the Envoy v3 SotW AggregatedDiscoveryService (ADS)
-// server with per-node least-privilege snapshots, ["__none__"] sentinel
-// handling, make-before-break push ordering, and NACK circuit breaking.
+// Package xds implements the pure Delta AggregatedDiscoveryService (ADS v3)
+// server with a single aggregated Resource TypeURL (govoy.aigw.v1.Resource),
+// mTLS + NodeGrant least-privilege filtering, PushQueue coalescing with
+// concurrency limiting, stateless xxHash64 versioning, and structured JSON
+// NACK/Warning diagnostics.
 package xds
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"io"
 	"log"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	discoveryv3 "github.com/envoyproxy/go-control-plane/envoy/service/discovery/v3"
+	"golang.org/x/time/rate"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/types/known/anypb"
 
 	"go-voy/pkg/xds"
 
@@ -27,94 +28,135 @@ import (
 	"aigw-control-plane/internal/store"
 )
 
-// pushOrder enforces Make-Before-Break delivery priority across TypeURLs.
-var pushOrder = []string{
-	string(xds.SecretType),
-	string(xds.ClusterType),
-	string(xds.EndpointType),
-	string(xds.TeamMemberType),
-	string(xds.RateLimitPolicyType),
-	string(xds.QuotaPolicyType),
-	string(xds.ProviderPoolType),
-	string(xds.FallbackPolicyType),
-	string(xds.RouteGroupType),
-	string(xds.VirtualKeyType),
-	string(xds.RouteType),
-	string(xds.ListenerType),
-}
+const (
+	defaultConcurrentPushLimit = 100
+	defaultConnRateLimit       = 100 // connections/sec
+	defaultConnRateBurst       = 200
+)
 
-// Metrics tracks ADS server counters.
+// Metrics tracks Delta ADS server counters.
 type Metrics struct {
 	ConnectedNodes atomic.Int64
 	PushTotal      atomic.Uint64
 	ACKTotal       atomic.Uint64
 	NACKTotal      atomic.Uint64
+	WarnTotal      atomic.Uint64
 	CompileCount   atomic.Uint64
 }
 
-type subWatchState struct {
-	typeURL         string
-	names           []string
-	subscribed      bool
-	lastSentVersion string
-	lastSentNonce   string
-	ackedVersion    string
-	rejectedVersion string
-	lastError       string
-	updatedAt       time.Time
+type pushEvent struct {
+	req  *PushRequest
+	done func()
 }
 
-type activeStream struct {
-	id           int64
-	nodeID       string
-	nodeCluster  string
-	peerIdentity string
-	peerIDs      []string
-	verified     bool
-	notifyCh     chan struct{}
+type deltaConn struct {
+	id            int64
+	peerIDs       []string
+	verified      bool
+	ctx           context.Context
+	initializedCh chan struct{}
+	reqCh         chan *discoveryv3.DeltaDiscoveryRequest
+	pushCh        chan pushEvent
 
-	mu   sync.Mutex
-	subs map[string]*subWatchState
+	mu               sync.Mutex
+	nodeID           string
+	nodeCluster      string
+	peerIdentity     string
+	grantKey         string
+	watched          bool
+	sentVersions     map[string]string // resource key -> xxHash64 version last sent
+	lastNonce        string
+	ackedNonce       string
+	lastError        string
+	lastErrorVersion string
+	updatedAt        time.Time
 }
 
-func (s *activeStream) triggerPush() {
-	select {
-	case s.notifyCh <- struct{}{}:
-	default:
-	}
-}
-
-// Server implements discoveryv3.AggregatedDiscoveryServiceServer.
+// Server implements pure Delta AggregatedDiscoveryServiceServer.
 type Server struct {
 	discoveryv3.UnimplementedAggregatedDiscoveryServiceServer
 
-	instanceID  string
-	requireMTLS bool
-	trustPolicy TrustPolicy
-	store       store.ConfigStore
-	compiler    *compiler.Compiler
-	metrics     *Metrics
+	instanceID          string
+	requireMTLS         bool
+	trustPolicy         TrustPolicy
+	store               store.ConfigStore
+	compiler            *compiler.Compiler
+	metrics             *Metrics
+	pushQueue           *PushQueue
+	pushSem             chan struct{}
+	connLimiter         *rate.Limiter
+	concurrentPushLimit int
+
+	ready atomic.Bool
 
 	mu           sync.RWMutex
 	lastRevision int64
 	bundle       *domain.FullConfigBundle
-	snapshots    map[string]*compiler.NodeSnapshot // keyed by nodeID
-	streams      map[int64]*activeStream
-	nextStreamID atomic.Int64
+	grantSets    map[string]*compiler.GrantResourceSet // keyed by grantFingerprint
+	conns        map[int64]*deltaConn
+	nextConnID   atomic.Int64
 	nonceSeq     atomic.Uint64
+	pushVerSeq   atomic.Uint64
+
+	workerOnce sync.Once
+	stopCh     chan struct{}
 }
 
-// NewServer creates an ADS server backed by st and comp.
+// NewServer creates a pure Delta ADS server backed by st and comp.
 func NewServer(instanceID string, requireMTLS bool, st store.ConfigStore, comp *compiler.Compiler) *Server {
-	return &Server{
-		instanceID:  instanceID,
-		requireMTLS: requireMTLS,
-		store:       st,
-		compiler:    comp,
-		metrics:     &Metrics{},
-		snapshots:   make(map[string]*compiler.NodeSnapshot),
-		streams:     make(map[int64]*activeStream),
+	s := &Server{
+		instanceID:          instanceID,
+		requireMTLS:         requireMTLS,
+		store:               st,
+		compiler:            comp,
+		metrics:             &Metrics{},
+		pushQueue:           NewPushQueue(),
+		concurrentPushLimit: defaultConcurrentPushLimit,
+		pushSem:             make(chan struct{}, defaultConcurrentPushLimit),
+		connLimiter:         rate.NewLimiter(rate.Limit(defaultConnRateLimit), defaultConnRateBurst),
+		grantSets:           make(map[string]*compiler.GrantResourceSet),
+		conns:               make(map[int64]*deltaConn),
+		stopCh:              make(chan struct{}),
 	}
+	s.startPushDispatcher()
+	return s
+}
+
+func (s *Server) startPushDispatcher() {
+	s.workerOnce.Do(func() {
+		go func() {
+			for {
+				con, req := s.pushQueue.Dequeue()
+				if con == nil {
+					return
+				}
+				s.pushSem <- struct{}{}
+				go func(c *deltaConn, r *PushRequest) {
+					done := func() {
+						<-s.pushSem
+						s.pushQueue.MarkDone(c)
+					}
+					select {
+					case c.pushCh <- pushEvent{req: r, done: done}:
+					case <-c.ctx.Done():
+						done()
+					case <-s.stopCh:
+						done()
+					}
+				}(con, req)
+			}
+		}()
+	})
+}
+
+// Close shuts down the background push dispatcher cleanly.
+func (s *Server) Close() {
+	select {
+	case <-s.stopCh:
+	default:
+		close(s.stopCh)
+	}
+	s.pushQueue.ShutDown()
 }
 
 // SetTrustPolicy configures default SPIFFE ServiceAccount trust for CA-signed nodes.
@@ -124,13 +166,24 @@ func (s *Server) SetTrustPolicy(p TrustPolicy) {
 	s.mu.Unlock()
 }
 
-// Metrics returns live ADS server counters.
+// IsServerReady reports whether initial config compilation has completed.
+func (s *Server) IsServerReady() bool {
+	return s.ready.Load()
+}
+
+// Metrics returns live Delta ADS server counters.
 func (s *Server) Metrics() *Metrics {
 	return s.metrics
 }
 
-// Reload compiles snapshots for all currently connected nodes from the latest
-// store bundle and notifies streams whose TypeURL versions changed.
+// StreamAggregatedResources is deprecated and removed in favor of Delta ADS.
+func (s *Server) StreamAggregatedResources(_ discoveryv3.AggregatedDiscoveryService_StreamAggregatedResourcesServer) error {
+	return status.Error(codes.Unimplemented, "SotW ADS is deprecated; use DeltaAggregatedResources")
+}
+
+// Reload loads the latest FullConfigBundle, compiles per-grant Resource sets,
+// diffs changed resource keys, and enqueues coalesced dirty-key pushes for
+// affected connections.
 func (s *Server) Reload(ctx context.Context) error {
 	bundle, err := s.store.LoadFullBundle(ctx)
 	if err != nil {
@@ -139,79 +192,114 @@ func (s *Server) Reload(ctx context.Context) error {
 
 	s.mu.RLock()
 	trustPolicy := s.trustPolicy
-	type nodeReq struct {
-		nodeID   string
-		peerIDs  []string
-		verified bool
+	prevGrantSets := make(map[string]*compiler.GrantResourceSet, len(s.grantSets))
+	for k, v := range s.grantSets {
+		prevGrantSets[k] = v
 	}
-	nodes := make(map[string]nodeReq)
-	for _, st := range s.streams {
-		st.mu.Lock()
-		nid := st.nodeID
-		pids := st.peerIDs
-		ver := st.verified
-		st.mu.Unlock()
-		if nid != "" {
-			nodes[nid] = nodeReq{
-				nodeID:   nid,
-				peerIDs:  pids,
-				verified: ver,
-			}
-		}
+	conList := make([]*deltaConn, 0, len(s.conns))
+	for _, c := range s.conns {
+		conList = append(conList, c)
 	}
 	s.mu.RUnlock()
 
-	compiled := make(map[string]*compiler.NodeSnapshot, len(nodes))
-	// Deduplicate snapshot compilation across nodes that share an identical
-	// NodeGrant fingerprint (avoids O(N) redundant secret decryption & proto marshaling).
-	sharedByGrant := make(map[string]*compiler.NodeSnapshot)
-	for nodeID, req := range nodes {
-		grant, _, err := resolveNodeGrantWithPolicy(s.requireMTLS, trustPolicy, req.peerIDs, req.verified, nodeID, bundle.NodeGrants)
+	// Always compile the unrestricted/global set (or active grant sets) so the
+	// server is ready even before the first connection arrives.
+	nextGrantSets := make(map[string]*compiler.GrantResourceSet)
+	type connUpdate struct {
+		con         *deltaConn
+		prevGKey    string
+		nextGKey    string
+		revoked     bool
+	}
+	updates := make([]connUpdate, 0, len(conList))
+
+	for _, c := range conList {
+		c.mu.Lock()
+		nid := c.nodeID
+		oldGKey := c.grantKey
+		c.mu.Unlock()
+		if nid == "" {
+			continue
+		}
+		grant, _, err := resolveNodeGrantWithPolicy(s.requireMTLS, trustPolicy, c.peerIDs, c.verified, nid, bundle.NodeGrants)
 		if err != nil {
-			log.Printf("xds: node %q authorization revoked during reload: %v", nodeID, err)
+			log.Printf("xds: node %q authorization revoked during reload: %v", nid, err)
+			updates = append(updates, connUpdate{con: c, prevGKey: oldGKey, revoked: true})
 			continue
 		}
 		gKey := grantFingerprint(grant)
-		if cached, ok := sharedByGrant[gKey]; ok {
-			cp := *cached
-			cp.NodeID = nodeID
-			compiled[nodeID] = &cp
-			continue
+		if _, exists := nextGrantSets[gKey]; !exists {
+			set, err := s.compiler.CompileForGrant(grant, bundle)
+			if err != nil {
+				return fmt.Errorf("compile grant %q: %w", gKey, err)
+			}
+			nextGrantSets[gKey] = set
 		}
-		snap, err := s.compiler.CompileForNode(nodeID, grant, bundle)
+		updates = append(updates, connUpdate{con: c, prevGKey: oldGKey, nextGKey: gKey})
+	}
+
+	if len(nextGrantSets) == 0 && len(bundle.NodeGrants) == 0 {
+		set, err := s.compiler.CompileForGrant(nil, bundle)
 		if err != nil {
-			return fmt.Errorf("compile snapshot for node %q: %w", nodeID, err)
+			return fmt.Errorf("compile global set: %w", err)
 		}
-		sharedByGrant[gKey] = snap
-		compiled[nodeID] = snap
+		nextGrantSets[grantFingerprint(nil)] = set
 	}
 	s.metrics.CompileCount.Add(1)
+
+	// Compute dirty keys per grantKey.
+	dirtyByGrant := make(map[string]map[string]struct{}, len(nextGrantSets))
+	for gKey, nextSet := range nextGrantSets {
+		dirtyByGrant[gKey] = compiler.DiffGrantSets(prevGrantSets[gKey], nextSet)
+	}
 
 	s.mu.Lock()
 	s.lastRevision = bundle.Revision
 	s.bundle = bundle
-	s.snapshots = compiled
-	activeList := make([]*activeStream, 0, len(s.streams))
-	for _, st := range s.streams {
-		activeList = append(activeList, st)
-	}
+	s.grantSets = nextGrantSets
 	s.mu.Unlock()
+	s.ready.Store(true)
 
-	for _, st := range activeList {
-		st.triggerPush()
+	// Enqueue pushes only for connections whose grant changed or has dirty keys.
+	for _, u := range updates {
+		if u.revoked {
+			u.con.mu.Lock()
+			u.con.grantKey = "__revoked__"
+			u.con.mu.Unlock()
+			s.pushQueue.Enqueue(u.con, &PushRequest{Full: true})
+			continue
+		}
+		if u.prevGKey != u.nextGKey {
+			u.con.mu.Lock()
+			u.con.grantKey = u.nextGKey
+			u.con.mu.Unlock()
+			s.pushQueue.Enqueue(u.con, &PushRequest{Full: true})
+			continue
+		}
+		if dirty := dirtyByGrant[u.nextGKey]; len(dirty) > 0 {
+			s.pushQueue.Enqueue(u.con, &PushRequest{DirtyKeys: dirty})
+		}
 	}
 	return nil
 }
 
-// RunSyncLoop watches change notifications (with debounce) and falls back to
-// periodic revision polling until ctx is canceled.
+// RunSyncLoop watches change notifications with quiet/max debounce and falls
+// back to periodic revision polling until ctx is canceled.
 func (s *Server) RunSyncLoop(ctx context.Context, changes <-chan int64, debounce, pollInterval time.Duration) {
 	if debounce <= 0 {
-		debounce = 150 * time.Millisecond
+		debounce = 20 * time.Millisecond
+	}
+	maxDebounce := debounce * 10
+	if maxDebounce < 500*time.Millisecond {
+		maxDebounce = 500 * time.Millisecond
+	}
+	if maxDebounce > time.Second {
+		maxDebounce = time.Second
 	}
 	if pollInterval <= 0 {
 		pollInterval = 15 * time.Second
 	}
+
 	if err := s.Reload(ctx); err != nil && ctx.Err() == nil {
 		log.Printf("xds: initial reload error: %v", err)
 	}
@@ -219,30 +307,54 @@ func (s *Server) RunSyncLoop(ctx context.Context, changes <-chan int64, debounce
 	pollTicker := time.NewTicker(pollInterval)
 	defer pollTicker.Stop()
 
-	var debounceTimer *time.Timer
-	var debounceCh <-chan time.Time
+	var quietTimer *time.Timer
+	var quietCh <-chan time.Time
+	var maxTimer *time.Timer
+	var maxCh <-chan time.Time
+
+	stopTimers := func() {
+		if quietTimer != nil {
+			quietTimer.Stop()
+			quietTimer = nil
+			quietCh = nil
+		}
+		if maxTimer != nil {
+			maxTimer.Stop()
+			maxTimer = nil
+			maxCh = nil
+		}
+	}
 
 	armDebounce := func() {
-		if debounceTimer == nil {
-			debounceTimer = time.NewTimer(debounce)
-			debounceCh = debounceTimer.C
+		if quietTimer == nil {
+			quietTimer = time.NewTimer(debounce)
+			quietCh = quietTimer.C
 		} else {
-			if !debounceTimer.Stop() {
+			if !quietTimer.Stop() {
 				select {
-				case <-debounceTimer.C:
+				case <-quietTimer.C:
 				default:
 				}
 			}
-			debounceTimer.Reset(debounce)
+			quietTimer.Reset(debounce)
+		}
+		if maxTimer == nil {
+			maxTimer = time.NewTimer(maxDebounce)
+			maxCh = maxTimer.C
+		}
+	}
+
+	triggerReload := func() {
+		stopTimers()
+		if err := s.Reload(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("xds: reload on change error: %v", err)
 		}
 	}
 
 	for {
 		select {
 		case <-ctx.Done():
-			if debounceTimer != nil {
-				debounceTimer.Stop()
-			}
+			stopTimers()
 			return
 		case _, ok := <-changes:
 			if !ok {
@@ -250,12 +362,10 @@ func (s *Server) RunSyncLoop(ctx context.Context, changes <-chan int64, debounce
 				continue
 			}
 			armDebounce()
-		case <-debounceCh:
-			debounceCh = nil
-			debounceTimer = nil
-			if err := s.Reload(ctx); err != nil && ctx.Err() == nil {
-				log.Printf("xds: reload on change error: %v", err)
-			}
+		case <-quietCh:
+			triggerReload()
+		case <-maxCh:
+			triggerReload()
 		case <-pollTicker.C:
 			latest, err := s.store.LatestRevision(ctx)
 			if err != nil {
@@ -273,55 +383,73 @@ func (s *Server) RunSyncLoop(ctx context.Context, changes <-chan int64, debounce
 	}
 }
 
-// StreamAggregatedResources implements Envoy v3 SotW ADS bidirectional streaming.
-func (s *Server) StreamAggregatedResources(stream discoveryv3.AggregatedDiscoveryService_StreamAggregatedResourcesServer) error {
+// DeltaAggregatedResources implements Envoy v3 Delta ADS streaming for the
+// single aggregated Resource TypeURL (govoy.aigw.v1.Resource).
+func (s *Server) DeltaAggregatedResources(stream discoveryv3.AggregatedDiscoveryService_DeltaAggregatedResourcesServer) error {
 	ctx := stream.Context()
+	if err := s.connLimiter.Wait(ctx); err != nil {
+		return status.Errorf(codes.ResourceExhausted, "connection rate limit: %v", err)
+	}
+
 	peerIDs, verified := PeerIdentitiesFromContext(ctx)
 	if s.requireMTLS && !verified {
 		return status.Error(codes.PermissionDenied, "verified mTLS client certificate is required")
 	}
 
-	st := &activeStream{
-		id:       s.nextStreamID.Add(1),
-		peerIDs:  peerIDs,
-		verified: verified,
-		notifyCh: make(chan struct{}, 1),
-		subs:     make(map[string]*subWatchState),
+	// Ensure initial config bundle has been loaded (prevents pushing empty
+	// cache on cold start if RunSyncLoop hasn't finished yet).
+	if !s.IsServerReady() {
+		if err := s.ensureBundleLoaded(ctx); err != nil {
+			return status.Errorf(codes.Unavailable, "control plane not ready: %v", err)
+		}
 	}
 
-	s.mu.Lock()
-	s.streams[st.id] = st
-	s.mu.Unlock()
-	s.metrics.ConnectedNodes.Add(1)
+	con := &deltaConn{
+		id:            s.nextConnID.Add(1),
+		peerIDs:       peerIDs,
+		verified:      verified,
+		ctx:           ctx,
+		initializedCh: make(chan struct{}),
+		reqCh:         make(chan *discoveryv3.DeltaDiscoveryRequest, 16),
+		pushCh:        make(chan pushEvent, 1),
+		sentVersions:  make(map[string]string),
+	}
 
 	defer func() {
-		s.metrics.ConnectedNodes.Add(-1)
+		s.pushQueue.Remove(con)
 		s.mu.Lock()
-		delete(s.streams, st.id)
+		_, existed := s.conns[con.id]
+		delete(s.conns, con.id)
 		s.mu.Unlock()
-		if st.nodeID != "" {
-			s.persistSyncStatus(context.Background(), st, false)
+		if existed {
+			s.metrics.ConnectedNodes.Add(-1)
+			con.mu.Lock()
+			nid := con.nodeID
+			con.mu.Unlock()
+			if nid != "" {
+				s.persistSyncStatus(context.Background(), con, false)
+			}
 		}
 	}()
 
-	reqCh := make(chan *discoveryv3.DiscoveryRequest, 16)
 	recvErrCh := make(chan error, 1)
-	go func() {
-		for {
-			req, err := stream.Recv()
-			if err != nil {
-				recvErrCh <- err
-				return
-			}
-			select {
-			case reqCh <- req:
-			case <-ctx.Done():
-				return
-			}
+	go s.receiveDelta(ctx, stream, con, recvErrCh)
+
+	// Wait for first request to initialize and register the connection before
+	// opening push delivery (eliminates initial-push vs incremental-push race).
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case err := <-recvErrCh:
+		if err == io.EOF {
+			return nil
 		}
-	}()
+		return err
+	case <-con.initializedCh:
+	}
 
 	for {
+		// Two-stage select: prioritize latency-sensitive client requests/ACKs.
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -330,255 +458,435 @@ func (s *Server) StreamAggregatedResources(stream discoveryv3.AggregatedDiscover
 				return nil
 			}
 			return err
-		case req := <-reqCh:
-			if err := s.handleRequest(ctx, stream, st, req); err != nil {
+		case req := <-con.reqCh:
+			if err := s.handleDeltaRequest(ctx, stream, con, req); err != nil {
 				return err
 			}
-		case <-st.notifyCh:
-			if err := s.pushPending(stream, st); err != nil {
+			continue
+		default:
+		}
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case err := <-recvErrCh:
+			if err == io.EOF {
+				return nil
+			}
+			return err
+		case req := <-con.reqCh:
+			if err := s.handleDeltaRequest(ctx, stream, con, req); err != nil {
+				return err
+			}
+		case ev := <-con.pushCh:
+			err := s.pushIncremental(stream, con, ev.req)
+			ev.done()
+			if err != nil {
 				return err
 			}
 		}
 	}
 }
 
-func (s *Server) handleRequest(
+func (s *Server) receiveDelta(
 	ctx context.Context,
-	stream discoveryv3.AggregatedDiscoveryService_StreamAggregatedResourcesServer,
-	st *activeStream,
-	req *discoveryv3.DiscoveryRequest,
-) error {
-	if st.nodeID == "" {
-		nodeID := req.GetNode().GetId()
-		if nodeID == "" {
-			return status.Error(codes.InvalidArgument, "discovery_request.node.id is required")
+	stream discoveryv3.AggregatedDiscoveryService_DeltaAggregatedResourcesServer,
+	con *deltaConn,
+	recvErrCh chan<- error,
+) {
+	first := true
+	for {
+		req, err := stream.Recv()
+		if err != nil {
+			recvErrCh <- err
+			return
 		}
-		if err := s.ensureNodeSnapshot(ctx, st, nodeID, req.GetNode().GetCluster()); err != nil {
-			return err
+		if first {
+			first = false
+			if err := s.initConnection(ctx, con, req); err != nil {
+				recvErrCh <- err
+				return
+			}
+			close(con.initializedCh)
+		}
+		select {
+		case con.reqCh <- req:
+		case <-ctx.Done():
+			return
 		}
 	}
+}
 
+func (s *Server) initConnection(ctx context.Context, con *deltaConn, req *discoveryv3.DeltaDiscoveryRequest) error {
+	nodeID := req.GetNode().GetId()
+	if nodeID == "" {
+		return status.Error(codes.InvalidArgument, "first DeltaDiscoveryRequest must include node.id")
+	}
+
+	if err := s.ensureBundleLoaded(ctx); err != nil {
+		return status.Errorf(codes.Unavailable, "load config bundle: %v", err)
+	}
+
+	s.mu.RLock()
+	bundle := s.bundle
+	trustPolicy := s.trustPolicy
+	s.mu.RUnlock()
+
+	grant, peerID, err := resolveNodeGrantWithPolicy(s.requireMTLS, trustPolicy, con.peerIDs, con.verified, nodeID, bundle.NodeGrants)
+	if err != nil {
+		return err
+	}
+	gKey := grantFingerprint(grant)
+
+	s.mu.RLock()
+	_, hasSet := s.grantSets[gKey]
+	s.mu.RUnlock()
+	if !hasSet {
+		set, err := s.compiler.CompileForGrant(grant, bundle)
+		if err != nil {
+			return status.Errorf(codes.Internal, "compile grant set: %v", err)
+		}
+		s.mu.Lock()
+		if _, exists := s.grantSets[gKey]; !exists {
+			s.grantSets[gKey] = set
+		}
+		s.mu.Unlock()
+	}
+
+	con.mu.Lock()
+	con.nodeID = nodeID
+	con.nodeCluster = req.GetNode().GetCluster()
+	con.peerIdentity = peerID
+	con.grantKey = gKey
+	con.updatedAt = time.Now().UTC()
+	con.mu.Unlock()
+
+	s.mu.Lock()
+	s.conns[con.id] = con
+	s.mu.Unlock()
+	s.metrics.ConnectedNodes.Add(1)
+	s.persistSyncStatus(ctx, con, true)
+	return nil
+}
+
+func (s *Server) ensureBundleLoaded(ctx context.Context) error {
+	s.mu.RLock()
+	loaded := s.bundle != nil
+	s.mu.RUnlock()
+	if loaded {
+		return nil
+	}
+	return s.Reload(ctx)
+}
+
+func (s *Server) handleDeltaRequest(
+	ctx context.Context,
+	stream discoveryv3.AggregatedDiscoveryService_DeltaAggregatedResourcesServer,
+	con *deltaConn,
+	req *discoveryv3.DeltaDiscoveryRequest,
+) error {
 	typeURL := req.GetTypeUrl()
 	if typeURL == "" {
 		return nil
 	}
-
-	st.mu.Lock()
-	ws, ok := st.subs[typeURL]
-	if !ok {
-		ws = &subWatchState{typeURL: typeURL}
-		st.subs[typeURL] = ws
+	if typeURL != string(xds.ResourceType) {
+		// Unrecognized TypeURL: ignore politely without tearing down stream.
+		log.Printf("xds: ignoring unsupported delta type_url %q from node=%q", typeURL, con.nodeID)
+		return nil
 	}
-	ws.subscribed = true
-	ws.names = append([]string(nil), req.GetResourceNames()...)
-	ws.updatedAt = time.Now().UTC()
 
-	isAckOrNack := req.GetResponseNonce() != "" && req.GetResponseNonce() == ws.lastSentNonce
+	// 1. Always process ErrorDetail first (even if nonce is stale) so structured
+	//    NACK / Warning diagnostics are never dropped.
 	if req.GetErrorDetail() != nil {
-		// NACK received: record rejectedVersion to break retry loops.
-		ws.rejectedVersion = ws.lastSentVersion
-		ws.lastError = req.GetErrorDetail().GetMessage()
-		s.metrics.NACKTotal.Add(1)
-		log.Printf("xds: NACK from node=%q type=%s rejected_version=%q err=%q",
-			st.nodeID, typeURL, ws.rejectedVersion, ws.lastError)
-		st.mu.Unlock()
-		s.persistSyncStatus(ctx, st, true)
-		return nil
-	}
-	if isAckOrNack {
-		ws.ackedVersion = req.GetVersionInfo()
-		ws.lastError = ""
-		ws.rejectedVersion = ""
-		s.metrics.ACKTotal.Add(1)
-		st.mu.Unlock()
-		go s.persistSyncStatus(context.Background(), st, true)
-		return nil
-	}
-	// Initial subscription or SetResourceNames update.
-	if req.GetVersionInfo() != "" && ws.ackedVersion == "" {
-		ws.ackedVersion = req.GetVersionInfo()
-	}
-	st.mu.Unlock()
+		rawMsg := req.GetErrorDetail().GetMessage()
+		diags := xds.ParseDiagnostics(rawMsg)
+		hasErr := xds.HasDiagnosticErrors(diags)
 
-	return s.pushPending(stream, st)
-}
-
-func (s *Server) ensureNodeSnapshot(ctx context.Context, st *activeStream, nodeID, nodeCluster string) error {
-	s.mu.RLock()
-	bundle := s.bundle
-	snap := s.snapshots[nodeID]
-	s.mu.RUnlock()
-
-	if bundle == nil {
-		var err error
-		bundle, err = s.store.LoadFullBundle(ctx)
-		if err != nil {
-			return status.Errorf(codes.Unavailable, "load config bundle: %v", err)
-		}
-		s.mu.Lock()
-		if s.bundle == nil {
-			s.bundle = bundle
-			s.lastRevision = bundle.Revision
-		} else {
-			bundle = s.bundle
-		}
-		s.mu.Unlock()
-	}
-
-	s.mu.RLock()
-	trustPolicy := s.trustPolicy
-	s.mu.RUnlock()
-	grant, peerID, err := resolveNodeGrantWithPolicy(s.requireMTLS, trustPolicy, st.peerIDs, st.verified, nodeID, bundle.NodeGrants)
-	if err != nil {
-		return err
-	}
-	st.mu.Lock()
-	st.nodeID = nodeID
-	st.nodeCluster = nodeCluster
-	st.peerIdentity = peerID
-	st.mu.Unlock()
-
-	if snap == nil {
-		snap, err = s.compiler.CompileForNode(nodeID, grant, bundle)
-		if err != nil {
-			return status.Errorf(codes.Internal, "compile node snapshot: %v", err)
-		}
-		s.mu.Lock()
-		s.snapshots[nodeID] = snap
-		s.mu.Unlock()
-	}
-	s.persistSyncStatus(ctx, st, true)
-	return nil
-}
-
-func (s *Server) pushPending(
-	stream discoveryv3.AggregatedDiscoveryService_StreamAggregatedResourcesServer,
-	st *activeStream,
-) error {
-	if st.nodeID == "" {
-		return nil
-	}
-	s.mu.RLock()
-	snap := s.snapshots[st.nodeID]
-	s.mu.RUnlock()
-	if snap == nil {
-		return nil
-	}
-
-	for _, typeURL := range pushOrder {
-		set, ok := snap.Types[typeURL]
-		if !ok {
-			continue
-		}
-
-		st.mu.Lock()
-		ws, subscribed := st.subs[typeURL]
-		if !subscribed || !ws.subscribed {
-			st.mu.Unlock()
-			continue
-		}
-
-		// Handle ["__none__"] empty-subscription sentinel for EDS / SDS.
-		if !set.Wildcard && len(ws.names) == 1 && ws.names[0] == "__none__" {
-			if ws.ackedVersion == "" && ws.lastSentVersion == "" {
-				nonce := s.nextNonce()
-				ws.lastSentVersion = "empty-0"
-				ws.lastSentNonce = nonce
-				st.mu.Unlock()
-				if err := stream.Send(&discoveryv3.DiscoveryResponse{
-					TypeUrl:     typeURL,
-					VersionInfo: "empty-0",
-					Nonce:       nonce,
-				}); err != nil {
-					return err
+		var errMsgs []string
+		con.mu.Lock()
+		con.updatedAt = time.Now().UTC()
+		for _, d := range diags {
+			if d.Warn != "" {
+				s.metrics.WarnTotal.Add(1)
+			}
+			if d.Error != "" {
+				errMsgs = append(errMsgs, fmt.Sprintf("%s: %s", d.Key, d.Error))
+				// Exclude rejected key from sentVersions so reconnects or
+				// fixed updates re-deliver it, without looping immediately.
+				if d.Key != "" {
+					delete(con.sentVersions, d.Key)
 				}
-				s.metrics.PushTotal.Add(1)
+			}
+		}
+		if hasErr {
+			s.metrics.NACKTotal.Add(1)
+			con.lastError = strings.Join(errMsgs, "; ")
+			con.lastErrorVersion = req.GetResponseNonce()
+			log.Printf("xds(delta): NACK from node=%q nonce=%q errors=%q", con.nodeID, req.GetResponseNonce(), con.lastError)
+			con.mu.Unlock()
+			s.persistSyncStatus(ctx, con, true)
+			return nil
+		}
+		// Warning-only: treat as ACK while recording warnings.
+		if req.GetResponseNonce() != "" && req.GetResponseNonce() == con.lastNonce {
+			con.ackedNonce = req.GetResponseNonce()
+			con.lastError = ""
+			s.metrics.ACKTotal.Add(1)
+		}
+		con.mu.Unlock()
+		go s.persistSyncStatus(context.Background(), con, true)
+		return nil
+	}
+
+	con.mu.Lock()
+	isInitial := !con.watched
+	respNonce := req.GetResponseNonce()
+	lastNonce := con.lastNonce
+	con.updatedAt = time.Now().UTC()
+
+	// 2. Initial subscription / reconnect: diff against initial_resource_versions.
+	if isInitial {
+		con.watched = true
+		con.sentVersions = make(map[string]string, len(req.GetInitialResourceVersions()))
+		for k, v := range req.GetInitialResourceVersions() {
+			con.sentVersions[k] = v
+		}
+		con.mu.Unlock()
+		return s.pushInitial(stream, con, req.GetInitialResourceVersions())
+	}
+
+	// 3. Stale nonce filter.
+	if respNonce != "" && respNonce != lastNonce {
+		con.mu.Unlock()
+		return nil
+	}
+
+	// 4. Normal ACK.
+	if respNonce != "" && respNonce == lastNonce {
+		con.ackedNonce = respNonce
+		con.lastError = ""
+		con.lastErrorVersion = ""
+		s.metrics.ACKTotal.Add(1)
+		con.mu.Unlock()
+		go s.persistSyncStatus(context.Background(), con, true)
+		return nil
+	}
+
+	// 5. Explicit client re-subscription with empty nonce.
+	con.mu.Unlock()
+	return s.pushIncremental(stream, con, &PushRequest{Full: true})
+}
+
+// pushInitial computes the initial or reconnect delta against client's
+// initial_resource_versions (skipping unchanged xxHash64 versions).
+func (s *Server) pushInitial(
+	stream discoveryv3.AggregatedDiscoveryService_DeltaAggregatedResourcesServer,
+	con *deltaConn,
+	initialVersions map[string]string,
+) error {
+	set := s.grantSetFor(con)
+
+	var upserts []*discoveryv3.Resource
+	var removed []string
+
+	con.mu.Lock()
+	nextSent := make(map[string]string)
+
+	if set != nil {
+		keys := make([]string, 0, len(set.Resources))
+		for k := range set.Resources {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+
+		for _, k := range keys {
+			dr := set.Resources[k]
+			nextSent[k] = dr.Version
+			if prevVer, ok := initialVersions[k]; ok && prevVer == dr.Version {
 				continue
 			}
-			st.mu.Unlock()
+			upserts = append(upserts, dr.Resource)
+		}
+	}
+
+	for clientKey := range initialVersions {
+		if set == nil {
+			removed = append(removed, clientKey)
 			continue
 		}
+		if _, exists := set.Resources[clientKey]; !exists {
+			removed = append(removed, clientKey)
+		}
+	}
+	sort.Strings(removed)
 
-		var (
-			outResources []*anypb.Any
-			targetVer    string
-		)
-		if set.Wildcard || len(ws.names) == 0 {
-			names := make([]string, 0, len(set.Resources))
+	// Always send the initial response (even if empty when reconnecting with
+	// 100% up-to-date hashes) so the data plane can unblock its Ready probe!
+	nonce := s.nextNonce()
+	sysVer := s.nextPushVersion(set)
+	con.sentVersions = nextSent
+	con.lastNonce = nonce
+	con.updatedAt = time.Now().UTC()
+	con.mu.Unlock()
+
+	if err := stream.Send(&discoveryv3.DeltaDiscoveryResponse{
+		SystemVersionInfo: sysVer,
+		TypeUrl:           string(xds.ResourceType),
+		Nonce:             nonce,
+		Resources:         upserts,
+		RemovedResources:  removed,
+	}); err != nil {
+		return err
+	}
+	s.metrics.PushTotal.Add(1)
+	return nil
+}
+
+// pushIncremental computes a delta for DirtyKeys (or Full set on grant change)
+// and skips network send if nothing changed for this connection.
+func (s *Server) pushIncremental(
+	stream discoveryv3.AggregatedDiscoveryService_DeltaAggregatedResourcesServer,
+	con *deltaConn,
+	req *PushRequest,
+) error {
+	if req == nil {
+		return nil
+	}
+	con.mu.Lock()
+	if !con.watched {
+		con.mu.Unlock()
+		return nil
+	}
+	con.mu.Unlock()
+
+	set := s.grantSetFor(con)
+
+	var upserts []*discoveryv3.Resource
+	var removed []string
+
+	con.mu.Lock()
+	if req.Full {
+		nextSent := make(map[string]string)
+		if set != nil {
+			keys := make([]string, 0, len(set.Resources))
 			for k := range set.Resources {
-				names = append(names, k)
+				keys = append(keys, k)
 			}
-			sort.Strings(names)
-			for _, k := range names {
-				outResources = append(outResources, set.Resources[k])
-			}
-			targetVer = set.Version
-		} else {
-			reqNames := append([]string(nil), ws.names...)
-			sort.Strings(reqNames)
-			h := sha256.New()
-			h.Write([]byte(typeURL))
-			for _, name := range reqNames {
-				if res, exists := set.Resources[name]; exists {
-					outResources = append(outResources, res)
-					h.Write([]byte{0})
-					h.Write([]byte(name))
-					h.Write([]byte{0})
-					h.Write(res.GetValue())
+			sort.Strings(keys)
+			for _, k := range keys {
+				dr := set.Resources[k]
+				nextSent[k] = dr.Version
+				if prev, ok := con.sentVersions[k]; !ok || prev != dr.Version {
+					upserts = append(upserts, dr.Resource)
 				}
 			}
-			targetVer = "v-" + hex.EncodeToString(h.Sum(nil))[:12]
 		}
-
-		// Skip if already ACKed, already sent on this stream, or rejected (NACK circuit breaker).
-		if targetVer == ws.ackedVersion || targetVer == ws.lastSentVersion || targetVer == ws.rejectedVersion {
-			st.mu.Unlock()
-			continue
+		for prevKey := range con.sentVersions {
+			if set == nil {
+				removed = append(removed, prevKey)
+			} else if _, ok := set.Resources[prevKey]; !ok {
+				removed = append(removed, prevKey)
+			}
 		}
-
-		nonce := s.nextNonce()
-		ws.lastSentVersion = targetVer
-		ws.lastSentNonce = nonce
-		st.mu.Unlock()
-
-		if err := stream.Send(&discoveryv3.DiscoveryResponse{
-			TypeUrl:     typeURL,
-			VersionInfo: targetVer,
-			Nonce:       nonce,
-			Resources:   outResources,
-		}); err != nil {
-			return err
+		sort.Strings(removed)
+		if len(upserts) == 0 && len(removed) == 0 {
+			con.mu.Unlock()
+			return nil
 		}
-		s.metrics.PushTotal.Add(1)
+		con.sentVersions = nextSent
+	} else {
+		keys := make([]string, 0, len(req.DirtyKeys))
+		for k := range req.DirtyKeys {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			var dr *compiler.DiscoveryResource
+			if set != nil {
+				dr = set.Resources[k]
+			}
+			if dr != nil {
+				if prev, ok := con.sentVersions[k]; !ok || prev != dr.Version {
+					upserts = append(upserts, dr.Resource)
+					con.sentVersions[k] = dr.Version
+				}
+			} else {
+				if _, wasSent := con.sentVersions[k]; wasSent {
+					removed = append(removed, k)
+					delete(con.sentVersions, k)
+				}
+			}
+		}
+		if len(upserts) == 0 && len(removed) == 0 {
+			con.mu.Unlock()
+			return nil
+		}
 	}
+
+	nonce := s.nextNonce()
+	sysVer := s.nextPushVersion(set)
+	con.lastNonce = nonce
+	con.updatedAt = time.Now().UTC()
+	con.mu.Unlock()
+
+	if err := stream.Send(&discoveryv3.DeltaDiscoveryResponse{
+		SystemVersionInfo: sysVer,
+		TypeUrl:           string(xds.ResourceType),
+		Nonce:             nonce,
+		Resources:         upserts,
+		RemovedResources:  removed,
+	}); err != nil {
+		return err
+	}
+	s.metrics.PushTotal.Add(1)
 	return nil
+}
+
+func (s *Server) grantSetFor(con *deltaConn) *compiler.GrantResourceSet {
+	con.mu.Lock()
+	gKey := con.grantKey
+	con.mu.Unlock()
+	if gKey == "__revoked__" {
+		return nil
+	}
+	s.mu.RLock()
+	set := s.grantSets[gKey]
+	s.mu.RUnlock()
+	return set
 }
 
 func (s *Server) nextNonce() string {
 	return fmt.Sprintf("n-%d", s.nonceSeq.Add(1))
 }
 
-func (s *Server) persistSyncStatus(ctx context.Context, st *activeStream, connected bool) {
-	st.mu.Lock()
-	states := make(map[string]domain.TypeSyncState, len(st.subs))
-	for k, ws := range st.subs {
-		states[k] = domain.TypeSyncState{
-			ACKVersion:  ws.ackedVersion,
-			NACKVersion: ws.rejectedVersion,
-			LastError:   ws.lastError,
-			UpdatedAt:   ws.updatedAt,
-		}
+func (s *Server) nextPushVersion(set *compiler.GrantResourceSet) string {
+	rev := int64(0)
+	if set != nil {
+		rev = set.Revision
+	}
+	return fmt.Sprintf("r%d-p%d", rev, s.pushVerSeq.Add(1))
+}
+
+func (s *Server) persistSyncStatus(ctx context.Context, con *deltaConn, connected bool) {
+	con.mu.Lock()
+	states := map[string]domain.TypeSyncState{
+		string(xds.ResourceType): {
+			ACKVersion:  con.ackedNonce,
+			NACKVersion: con.lastErrorVersion,
+			LastError:   con.lastError,
+			UpdatedAt:   con.updatedAt,
+		},
 	}
 	syncSt := domain.NodeSyncStatus{
-		NodeID:       st.nodeID,
-		NodeCluster:  st.nodeCluster,
-		PeerIdentity: st.peerIdentity,
+		NodeID:       con.nodeID,
+		NodeCluster:  con.nodeCluster,
+		PeerIdentity: con.peerIdentity,
 		CPInstanceID: s.instanceID,
 		Connected:    connected,
 		TypeStates:   states,
 		LastSeenAt:   time.Now().UTC(),
 	}
-	st.mu.Unlock()
+	con.mu.Unlock()
 
 	_ = s.store.UpsertNodeSyncStatus(ctx, syncSt)
 }
