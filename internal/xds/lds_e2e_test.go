@@ -111,7 +111,6 @@ func TestControlPlaneToGoVoyDynamicLDSHotPortSwitch(t *testing.T) {
 				Address:             adsLn.Addr().String(),
 				Insecure:            true,
 				EnableLDS:           true,
-				RequiredTypes:       []string{"CDS", "RDS", "LDS"},
 				InitialFetchTimeout: config.Duration(5 * time.Second),
 				BackoffBase:         config.Duration(20 * time.Millisecond),
 				BackoffMax:          config.Duration(100 * time.Millisecond),

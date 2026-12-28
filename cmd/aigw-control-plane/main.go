@@ -1,5 +1,5 @@
 // Command aigw-control-plane runs the AI Gateway control plane (REST Admin API
-// and Envoy v3 SotW ADS management server).
+// and Envoy v3 Delta ADS management server).
 package main
 
 import (

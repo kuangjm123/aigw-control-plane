@@ -14,9 +14,9 @@ import (
 	"google.golang.org/grpc"
 
 	"go-voy/pkg/aigw"
+	"go-voy/pkg/bundle"
 	"go-voy/pkg/config"
 	"go-voy/pkg/istio"
-	"go-voy/pkg/router"
 	"go-voy/pkg/secret"
 	"go-voy/pkg/stats"
 	"go-voy/pkg/upstream"
@@ -181,10 +181,7 @@ func TestControlPlaneWithRealGoVoyDataPlane(t *testing.T) {
 	reg := stats.NewRegistry()
 	clusters := upstream.NewManager(reg.Scope("cluster."))
 	secrets := secret.NewStore()
-	aigwStore := aigw.NewSnapshotStore()
-	routeHandles := map[string]*router.ProviderHandle{
-		"ai_routes": router.NewProviderHandle(nil),
-	}
+	bundles := bundle.NewStore()
 	mod, err := istio.New(istio.Options{
 		Node: config.Node{ID: "govoy-e2e-01", Cluster: "ai-prod"},
 		ADS: &config.ADSConfig{
@@ -193,16 +190,10 @@ func TestControlPlaneWithRealGoVoyDataPlane(t *testing.T) {
 			InitialFetchTimeout: config.Duration(5 * time.Second),
 			BackoffBase:         config.Duration(20 * time.Millisecond),
 			BackoffMax:          config.Duration(100 * time.Millisecond),
-			RequiredTypes: []string{
-				"CDS", "EDS", "RDS", "SDS",
-				"TEAM_MEMBER", "VIRTUAL_KEY", "PROVIDER_POOL", "FALLBACK", "RATE_LIMIT", "QUOTA",
-			},
 		},
-		Clusters:          clusters,
-		RouteHandles:      routeHandles,
-		Secrets:           secrets,
-		AIGW:              aigwStore,
-		EnableM3Resources: true,
+		Clusters: clusters,
+		Secrets:  secrets,
+		Bundles:  bundles,
 		Security: &aigw.SecurityPolicy{
 			BaseURL: aigw.BaseURLPolicy{
 				AllowedDomains:  []string{"api.openai.com"},
@@ -218,17 +209,19 @@ func TestControlPlaneWithRealGoVoyDataPlane(t *testing.T) {
 	defer mod.Close()
 
 	waitUntil(t, 5*time.Second, func() bool {
-		return mod.Ready() && aigwStore.Get() != nil
+		b := bundles.Load()
+		return mod.Ready() && b != nil && b.AIGW != nil
 	}, "go-voy data plane to become Ready with AIGW snapshot")
 
 	// Verify decrypted provider secret arrived via SDS.
-	rawKey, _, ok := secrets.GetGeneric("sds/openai-key-1")
+	rawKey, _, ok := bundles.Load().GetGeneric("sds/openai-key-1")
 	if !ok || string(rawKey) != "sk-openai-initial-v1" {
 		t.Fatalf("unexpected SDS provider key: ok=%v val=%q", ok, string(rawKey))
 	}
 
 	// Verify VirtualKey authenticates against go-voy's auth engine.
-	_, id, authErr := aigw.AuthenticateVirtualKey(aigwStore.Get(), secrets, "Bearer "+vkResp.Token)
+	b := bundles.Load()
+	_, id, authErr := aigw.AuthenticateVirtualKey(b.AIGW, b, "Bearer "+vkResp.Token)
 	if authErr != nil {
 		t.Fatalf("AuthenticateVirtualKey failed: %v", authErr)
 	}
@@ -248,12 +241,13 @@ func TestControlPlaneWithRealGoVoyDataPlane(t *testing.T) {
 	}, nil)
 
 	waitUntil(t, 5*time.Second, func() bool {
-		k, _, has := secrets.GetGeneric("sds/openai-key-1")
+		k, _, has := bundles.Load().GetGeneric("sds/openai-key-1")
 		return has && string(k) == "sk-openai-rotated-v2"
 	}, "SDS hot-rotated provider key on go-voy")
 
 	waitUntil(t, 5*time.Second, func() bool {
-		_, _, aErr := aigw.AuthenticateVirtualKey(aigwStore.Get(), secrets, "Bearer "+vkResp.Token)
+		cur := bundles.Load()
+		_, _, aErr := aigw.AuthenticateVirtualKey(cur.AIGW, cur, "Bearer "+vkResp.Token)
 		return aErr != nil && aErr.Reason == "key_disabled"
 	}, "disabled VirtualKey to take effect on go-voy")
 }
