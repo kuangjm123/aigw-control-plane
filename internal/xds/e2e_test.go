@@ -127,7 +127,6 @@ func TestControlPlaneWithRealGoVoyDataPlane(t *testing.T) {
 		"max_attempts": 2,
 	}, nil)
 	apiCall(t, httpSrv.URL, http.MethodPut, "/api/v1/rate-limit-policies/ratelimit/default", map[string]any{
-		"scope":        "SCOPE_KEY",
 		"qpm":          100,
 		"failure_mode": "FAIL_OPEN",
 		"backend":      "BACKEND_LOCAL",
@@ -140,6 +139,11 @@ func TestControlPlaneWithRealGoVoyDataPlane(t *testing.T) {
 		"max_reservation": 10000,
 		"failure_mode":    "FAIL_CLOSED",
 	}, nil)
+	apiCall(t, httpSrv.URL, http.MethodPut, "/api/v1/teams/team_ai", map[string]any{
+		"display_name":   "AI Team",
+		"status":         "ACTIVE",
+		"quota_policies": []string{"quota/daily"},
+	}, nil)
 
 	var vkResp domain.VirtualKey
 	apiCall(t, httpSrv.URL, http.MethodPost, "/api/v1/teams/team_ai/virtual-keys", map[string]any{
@@ -148,8 +152,7 @@ func TestControlPlaneWithRealGoVoyDataPlane(t *testing.T) {
 		"verifier_secret_name": "sds/vk-hmac-v1",
 		"allowed_models":       []string{"gpt-4o"},
 		"allowed_routes":       []string{"chat"},
-		"rate_limit_policy":    "ratelimit/default",
-		"quota_policy":         "quota/daily",
+		"rate_limit_policies":  []string{"ratelimit/default"},
 	}, &vkResp)
 	if vkResp.Token == "" {
 		t.Fatal("expected one-time plaintext token on VirtualKey creation")
@@ -165,11 +168,10 @@ func TestControlPlaneWithRealGoVoyDataPlane(t *testing.T) {
 						"name":  "chat",
 						"match": map[string]any{"prefix": "/v1/chat/completions"},
 						"ai": map[string]any{
-							"provider_pool":     "pool/openai",
-							"fallback_policy":   "fallback/default",
-							"rate_limit_policy": "ratelimit/default",
-							"quota_policy":      "quota/daily",
-							"allow_streaming":   true,
+							"provider_pool":       "pool/openai",
+							"fallback_policy":     "fallback/default",
+							"rate_limit_policies": []string{"ratelimit/default"},
+							"allow_streaming":     true,
 						},
 					},
 				},

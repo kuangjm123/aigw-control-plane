@@ -28,6 +28,7 @@ import (
 	"aigw-control-plane/internal/domain"
 	"aigw-control-plane/internal/gitops"
 	"aigw-control-plane/internal/providerprobe"
+	"aigw-control-plane/internal/redisro"
 	"aigw-control-plane/internal/store"
 	"aigw-control-plane/internal/validator"
 	"aigw-control-plane/internal/xds"
@@ -48,8 +49,9 @@ type Options struct {
 	GitOps            *gitops.Engine
 	UIHandler         http.Handler
 	ChatHandler       http.Handler
-	DB                *sql.DB // optional; checked in /readyz when non-nil
-	KafkaHealthCheck  func() bool // optional; checked in /readyz when non-nil
+	DB                 *sql.DB // optional; checked in /readyz when non-nil
+	RedisRO            redisro.Reader // optional read-only Redis client for effective-limits API
+	KafkaHealthCheck   func() bool // optional; checked in /readyz when non-nil
 	AdminToken        string
 	AllowInsecureDev  bool
 	AllowRegistration *bool
@@ -110,6 +112,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PATCH /api/v1/teams/{team_id}/virtual-keys/{key_id}", s.auth(s.handlePatchVirtualKey))
 	s.mux.HandleFunc("POST /api/v1/teams/{team_id}/virtual-keys/{key_id}/rotate", s.auth(s.handleRotateVirtualKey))
 	s.mux.HandleFunc("DELETE /api/v1/teams/{team_id}/virtual-keys/{key_id}", s.auth(s.handleDeleteVirtualKey))
+	s.mux.HandleFunc("GET /admin/v1/virtual-keys/{key_id}/effective-limits", s.auth(s.handleGetVirtualKeyEffectiveLimits))
+	s.mux.HandleFunc("GET /api/v1/virtual-keys/{key_id}/effective-limits", s.auth(s.handleGetVirtualKeyEffectiveLimits))
 
 	s.mux.HandleFunc("GET /api/v1/me/virtual-keys", s.auth(s.handleListMyVirtualKeys))
 	s.mux.HandleFunc("POST /api/v1/me/virtual-keys/{key_id}/reveal", s.auth(s.handleRevealMyVirtualKey))
@@ -425,12 +429,18 @@ func (s *Server) handleListTeams(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handlePutTeam(w http.ResponseWriter, r *http.Request) {
 	teamID := r.PathValue("team_id")
+	var p *auth.Principal
+	var ok bool
 	if _, err := s.opts.Store.GetTeam(r.Context(), teamID); err == nil {
-		if _, ok := requireTeamAccess(w, r, teamID, "ROLE_OWNER"); !ok {
+		p, ok = requireTeamAccess(w, r, teamID, "ROLE_OWNER")
+		if !ok {
 			return
 		}
-	} else if _, ok := requirePlatformAdmin(w, r); !ok {
-		return
+	} else {
+		p, ok = requirePlatformAdmin(w, r)
+		if !ok {
+			return
+		}
 	}
 	var t domain.Team
 	if err := decodeJSON(r, &t); err != nil {
@@ -441,7 +451,12 @@ func (s *Server) handlePutTeam(w http.ResponseWriter, r *http.Request) {
 	if t.Status == "" {
 		t.Status = "ACTIVE"
 	}
-	if err := s.opts.Validator.ValidateTeam(t); err != nil {
+	// Only platform administrators may grant PRIORITY_P0_CRITICAL.
+	if !p.IsPlatformAdmin && (strings.EqualFold(t.Priority, "PRIORITY_P0_CRITICAL") || strings.EqualFold(t.Priority, "P0")) {
+		writeErr(w, http.StatusForbidden, "forbidden", "only platform administrators may grant PRIORITY_P0_CRITICAL")
+		return
+	}
+	if err := s.opts.Validator.ValidateTeamCtx(r.Context(), t); err != nil {
 		writeErr(w, http.StatusUnprocessableEntity, "validation_error", err.Error())
 		return
 	}
@@ -451,6 +466,7 @@ func (s *Server) handlePutTeam(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.recordAudit(r, teamID, "team.upsert", "team", teamID, "SUCCESS")
+	s.attachConsistencyWarningHeader(w, r.Context(), teamID)
 	writeJSON(w, http.StatusOK, saved)
 }
 
@@ -520,6 +536,7 @@ func (s *Server) handlePutMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.recordAudit(r, teamID, "team_member.upsert", "team_member", m.MemberID, "SUCCESS")
+	s.attachConsistencyWarningHeader(w, r.Context(), teamID)
 	writeJSON(w, http.StatusOK, saved)
 }
 
@@ -556,8 +573,8 @@ type createVKRequest struct {
 	VerifierSecretName string   `json:"verifier_secret_name"`
 	AllowedModels      []string `json:"allowed_models"`
 	AllowedRoutes      []string `json:"allowed_routes"`
-	RateLimitPolicy    string   `json:"rate_limit_policy"`
-	QuotaPolicy        string   `json:"quota_policy"`
+	RateLimitPolicies  []string `json:"rate_limit_policies"`
+	PriorityOverride   string   `json:"priority_override"`
 }
 
 func (s *Server) isSelfMember(ctx context.Context, p *auth.Principal, teamID, memberID string) bool {
@@ -651,8 +668,8 @@ func (s *Server) handleCreateVirtualKey(w http.ResponseWriter, r *http.Request) 
 		VerifierDigest:     crypto.ComputeVirtualKeyDigest(hmacKey, rawToken),
 		AllowedModels:      req.AllowedModels,
 		AllowedRoutes:      req.AllowedRoutes,
-		RateLimitPolicy:    req.RateLimitPolicy,
-		QuotaPolicy:        req.QuotaPolicy,
+		RateLimitPolicies:  req.RateLimitPolicies,
+		PriorityOverride:   req.PriorityOverride,
 		Token:              rawToken,
 	}
 	if err := s.sealVirtualKeyToken(&vk, rawToken); err != nil {
@@ -673,12 +690,12 @@ func (s *Server) handleCreateVirtualKey(w http.ResponseWriter, r *http.Request) 
 }
 
 type patchVKRequest struct {
-	DisplayName     *string  `json:"display_name"`
-	Status          *string  `json:"status"`
-	AllowedModels   []string `json:"allowed_models"`
-	AllowedRoutes   []string `json:"allowed_routes"`
-	RateLimitPolicy *string  `json:"rate_limit_policy"`
-	QuotaPolicy     *string  `json:"quota_policy"`
+	DisplayName       *string  `json:"display_name"`
+	Status            *string  `json:"status"`
+	AllowedModels     []string `json:"allowed_models"`
+	AllowedRoutes     []string `json:"allowed_routes"`
+	RateLimitPolicies []string `json:"rate_limit_policies"`
+	PriorityOverride  *string  `json:"priority_override"`
 }
 
 func (s *Server) handlePatchVirtualKey(w http.ResponseWriter, r *http.Request) {
@@ -717,11 +734,11 @@ func (s *Server) handlePatchVirtualKey(w http.ResponseWriter, r *http.Request) {
 	if req.AllowedRoutes != nil {
 		vk.AllowedRoutes = req.AllowedRoutes
 	}
-	if req.RateLimitPolicy != nil {
-		vk.RateLimitPolicy = *req.RateLimitPolicy
+	if req.RateLimitPolicies != nil {
+		vk.RateLimitPolicies = req.RateLimitPolicies
 	}
-	if req.QuotaPolicy != nil {
-		vk.QuotaPolicy = *req.QuotaPolicy
+	if req.PriorityOverride != nil {
+		vk.PriorityOverride = *req.PriorityOverride
 	}
 	if err := s.opts.Validator.ValidateVirtualKey(r.Context(), *vk); err != nil {
 		writeErr(w, http.StatusUnprocessableEntity, "validation_error", err.Error())

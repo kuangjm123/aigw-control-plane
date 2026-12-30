@@ -121,14 +121,16 @@ type AiFallbackPolicy struct {
 
 // AiRateLimitPolicySpec defines spec for AiRateLimitPolicy CR.
 type AiRateLimitPolicySpec struct {
-	Scope              string  `json:"scope"`
-	QPM                *uint64 `json:"qpm,omitempty"`
-	TPM                *uint64 `json:"tpm,omitempty"`
-	Concurrency        *uint32 `json:"concurrency,omitempty"`
-	FailureMode        string  `json:"failureMode"`
-	OperationTimeoutMs *int64  `json:"operationTimeoutMs,omitempty"`
-	Estimation         string  `json:"estimation"`
-	Backend            string  `json:"backend"`
+	QPM                *uint64            `json:"qpm,omitempty"`
+	Burst              *uint64            `json:"burst,omitempty"`
+	TPM                *uint64            `json:"tpm,omitempty"`
+	Concurrency        *uint32            `json:"concurrency,omitempty"`
+	FailureMode        string             `json:"failureMode"`
+	OperationTimeoutMs *int64             `json:"operationTimeoutMs,omitempty"`
+	Estimation         string             `json:"estimation"`
+	Backend            string             `json:"backend"`
+	ModelMatch         *domain.ModelMatch `json:"modelMatch,omitempty"`
+	EnforcementMode    string             `json:"enforcementMode,omitempty"`
 }
 
 // AiRateLimitPolicy represents an aigw.govoy.io/v1alpha1 AiRateLimitPolicy CR.
@@ -140,14 +142,17 @@ type AiRateLimitPolicy struct {
 
 // AiQuotaPolicySpec defines spec for AiQuotaPolicy CR.
 type AiQuotaPolicySpec struct {
-	Period         string  `json:"period"`
-	Timezone       string  `json:"timezone"`
-	Unit           string  `json:"unit"`
-	Currency       string  `json:"currency,omitempty"`
-	HardLimit      uint64  `json:"hardLimit"`
-	SoftLimit      *uint64 `json:"softLimit,omitempty"`
-	MaxReservation uint64  `json:"maxReservation"`
-	FailureMode    string  `json:"failureMode"`
+	Period                         string  `json:"period"`
+	Timezone                       string  `json:"timezone"`
+	Unit                           string  `json:"unit"`
+	Currency                       string  `json:"currency,omitempty"`
+	HardLimit                      uint64  `json:"hardLimit"`
+	SoftLimit                      *uint64 `json:"softLimit,omitempty"`
+	MaxReservation                 uint64  `json:"maxReservation"`
+	FailureMode                    string  `json:"failureMode"`
+	EnforcementMode                string  `json:"enforcementMode,omitempty"`
+	AllowBoundedOverdraftOnFailure bool    `json:"allowBoundedOverdraftOnFailure,omitempty"`
+	TotalOverdraftBudget           *uint64 `json:"totalOverdraftBudget,omitempty"`
 }
 
 // AiQuotaPolicy represents an aigw.govoy.io/v1alpha1 AiQuotaPolicy CR.

@@ -47,6 +47,14 @@ type Config struct {
 			ConnMaxLifetime string `yaml:"conn_max_lifetime"`
 			PingTimeout     string `yaml:"ping_timeout"`
 		} `yaml:"postgres"`
+		Redis struct {
+			Address          string `yaml:"address"`
+			DB               int    `yaml:"db"`
+			UsernameEnv      string `yaml:"username_env"`
+			PasswordEnv      string `yaml:"password_env"`
+			TLSCAFile        string `yaml:"tls_ca_file"`
+			OperationTimeout string `yaml:"operation_timeout"`
+		} `yaml:"redis"`
 	} `yaml:"storage"`
 
 	Crypto struct {
@@ -228,6 +236,12 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.Storage.Postgres.PingTimeout == "" {
 		c.Storage.Postgres.PingTimeout = "5s"
+	}
+	if v := strings.TrimSpace(os.Getenv("AIGW_REDIS_ADDR")); v != "" && c.Storage.Redis.Address == "" {
+		c.Storage.Redis.Address = v
+	}
+	if c.Storage.Redis.OperationTimeout == "" {
+		c.Storage.Redis.OperationTimeout = "100ms"
 	}
 	if c.Crypto.ActiveKeyID == "" {
 		c.Crypto.ActiveKeyID = "v1"

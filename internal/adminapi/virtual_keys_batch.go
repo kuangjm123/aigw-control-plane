@@ -60,8 +60,7 @@ type batchIssueVKRequest struct {
 	DisplayNamePrefix  string   `json:"display_name_prefix"`
 	AllowedModels      []string `json:"allowed_models"`
 	AllowedRoutes      []string `json:"allowed_routes"`
-	RateLimitPolicy    string   `json:"rate_limit_policy"`
-	QuotaPolicy        string   `json:"quota_policy"`
+	RateLimitPolicies  []string `json:"rate_limit_policies"`
 	VerifierSecretName string   `json:"verifier_secret_name"`
 	SkipExisting       *bool    `json:"skip_existing"`
 	IncludeRoles       []string `json:"include_roles"`
@@ -283,8 +282,7 @@ func (s *Server) handleBatchIssueVirtualKeys(w http.ResponseWriter, r *http.Requ
 			VerifierDigest:     crypto.ComputeVirtualKeyDigest(hmacKey, rawToken),
 			AllowedModels:      append([]string(nil), allowedModels...),
 			AllowedRoutes:      append([]string(nil), allowedRoutes...),
-			RateLimitPolicy:    strings.TrimSpace(req.RateLimitPolicy),
-			QuotaPolicy:        strings.TrimSpace(req.QuotaPolicy),
+			RateLimitPolicies:  cleanNonEmpty(req.RateLimitPolicies),
 			Token:              rawToken,
 		}
 		if err := s.sealVirtualKeyToken(&vk, rawToken); err != nil {
@@ -403,10 +401,9 @@ type MyVirtualKeyView struct {
 	AllowedRoutes    []string  `json:"allowed_routes"`
 	EffectiveModels  []string  `json:"effective_models"`
 	BaseURLPath      string    `json:"base_url_path"`
-	RecommendedModel string    `json:"recommended_model"`
-	RateLimitPolicy  string    `json:"rate_limit_policy,omitempty"`
-	QuotaPolicy      string    `json:"quota_policy,omitempty"`
-	CreatedAt        time.Time `json:"created_at"`
+	RecommendedModel  string    `json:"recommended_model"`
+	RateLimitPolicies []string  `json:"rate_limit_policies,omitempty"`
+	CreatedAt         time.Time `json:"created_at"`
 	UpdatedAt        time.Time `json:"updated_at"`
 }
 
@@ -585,10 +582,9 @@ func (s *Server) handleListMyVirtualKeys(w http.ResponseWriter, r *http.Request)
 				AllowedRoutes:    vk.AllowedRoutes,
 				EffectiveModels:  effModels,
 				BaseURLPath:      basePath,
-				RecommendedModel: recModel,
-				RateLimitPolicy:  vk.RateLimitPolicy,
-				QuotaPolicy:      vk.QuotaPolicy,
-				CreatedAt:        vk.CreatedAt,
+				RecommendedModel:  recModel,
+				RateLimitPolicies: vk.RateLimitPolicies,
+				CreatedAt:         vk.CreatedAt,
 				UpdatedAt:        vk.UpdatedAt,
 			})
 		}

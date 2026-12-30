@@ -23,8 +23,10 @@ var resSegPattern = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$`)
 
 // Policy configures validator security bounds.
 type Policy struct {
-	BaseURL             aigw.BaseURLPolicy
-	MaxFallbackAttempts int
+	BaseURL                aigw.BaseURLPolicy
+	MaxFallbackAttempts    int
+	BaseCurrency           string // Phase 1 locked currency (default "USD")
+	MaxActiveKeysPerMember int    // Default 10
 }
 
 // Validator validates mutations against proto contracts and store state.
@@ -38,6 +40,12 @@ func New(st store.ConfigStore, policy Policy) *Validator {
 	if policy.MaxFallbackAttempts <= 0 {
 		policy.MaxFallbackAttempts = 5
 	}
+	if strings.TrimSpace(policy.BaseCurrency) == "" {
+		policy.BaseCurrency = aigw.DefaultBaseCurrency
+	}
+	if policy.MaxActiveKeysPerMember <= 0 {
+		policy.MaxActiveKeysPerMember = 10
+	}
 	return &Validator{store: st, policy: policy}
 }
 
@@ -50,6 +58,10 @@ func (v *Validator) BaseURLPolicy() aigw.BaseURLPolicy {
 }
 
 func (v *Validator) ValidateTeam(t domain.Team) error {
+	return v.ValidateTeamCtx(context.Background(), t)
+}
+
+func (v *Validator) ValidateTeamCtx(ctx context.Context, t domain.Team) error {
 	if !resSegPattern.MatchString(t.TeamID) {
 		return fmt.Errorf("invalid team_id %q", t.TeamID)
 	}
@@ -59,16 +71,57 @@ func (v *Validator) ValidateTeam(t domain.Team) error {
 	if t.Status != "ACTIVE" && t.Status != "DISABLED" {
 		return fmt.Errorf("invalid team status %q (must be ACTIVE or DISABLED)", t.Status)
 	}
+	if t.Priority != "" && parsePriority(t.Priority) == aigwv1.TrafficPriority_PRIORITY_UNSPECIFIED {
+		return fmt.Errorf("invalid team priority %q", t.Priority)
+	}
+	pb := &aigwv1.TeamConfig{
+		Name:              "team/" + t.TeamID,
+		TeamId:            t.TeamID,
+		Status:            parseTeamStatus(t.Status),
+		Priority:          parsePriority(t.Priority),
+		RateLimitPolicies: t.RateLimitPolicies,
+		QuotaPolicies:     t.QuotaPolicies,
+	}
+	if err := aigwv1.ValidateTeamConfig(pb); err != nil {
+		return err
+	}
+	if v.store != nil {
+		for _, name := range t.RateLimitPolicies {
+			rl, err := v.store.GetRateLimitPolicy(ctx, name)
+			if err != nil {
+				return fmt.Errorf("team rate_limit_policy %q not found: %w", name, err)
+			}
+			// Team layer allows: concurrency; and TPM ONLY with model_match. Reject QPM and non-model_match TPM!
+			if rl.QPM != nil || rl.Burst != nil {
+				return fmt.Errorf("team rate_limit_policy %q: qpm/burst is not allowed on team layer", name)
+			}
+			if rl.TPM != nil && (rl.ModelMatch == nil || (len(rl.ModelMatch.Models) == 0 && !rl.ModelMatch.PerModel)) {
+				return fmt.Errorf("team rate_limit_policy %q: tpm on team layer requires model_match", name)
+			}
+		}
+		for _, name := range t.QuotaPolicies {
+			qp, err := v.store.GetQuotaPolicy(ctx, name)
+			if err != nil {
+				return fmt.Errorf("team quota_policy %q not found: %w", name, err)
+			}
+			if err := v.checkBaseCurrency(qp); err != nil {
+				return fmt.Errorf("team quota_policy %q: %w", name, err)
+			}
+		}
+	}
 	return nil
 }
 
 func (v *Validator) ValidateTeamMember(ctx context.Context, m domain.TeamMember) error {
 	pb := &aigwv1.TeamMemberConfig{
-		Name:     fmt.Sprintf("tm/%s/%s", m.TeamID, m.MemberID),
-		TeamId:   m.TeamID,
-		MemberId: m.MemberID,
-		Role:     parseRole(m.Role),
-		Status:   parseStatus(m.Status),
+		Name:              fmt.Sprintf("tm/%s/%s", m.TeamID, m.MemberID),
+		TeamId:            m.TeamID,
+		MemberId:          m.MemberID,
+		UserId:            m.UserID,
+		Role:              parseRole(m.Role),
+		Status:            parseStatus(m.Status),
+		RateLimitPolicies: m.RateLimitPolicies,
+		QuotaPolicies:     m.QuotaPolicies,
 	}
 	if err := aigwv1.ValidateTeamMemberConfig(pb); err != nil {
 		return err
@@ -76,10 +129,43 @@ func (v *Validator) ValidateTeamMember(ctx context.Context, m domain.TeamMember)
 	if _, err := v.store.GetTeam(ctx, m.TeamID); err != nil {
 		return fmt.Errorf("team %q not found: %w", m.TeamID, err)
 	}
+	// Enforce team_members.user_id immutability once non-empty.
+	if members, err := v.store.ListTeamMembers(ctx, m.TeamID); err == nil {
+		for _, existing := range members {
+			if existing.MemberID == m.MemberID {
+				if existing.UserID != "" && m.UserID != existing.UserID {
+					return fmt.Errorf("team_member %s/%s: user_id is immutable once set (existing %q, got %q)", m.TeamID, m.MemberID, existing.UserID, m.UserID)
+				}
+				break
+			}
+		}
+	}
+	for _, name := range m.RateLimitPolicies {
+		rl, err := v.store.GetRateLimitPolicy(ctx, name)
+		if err != nil {
+			return fmt.Errorf("team_member rate_limit_policy %q not found: %w", name, err)
+		}
+		// TeamMember layer allows ONLY concurrency (no QPM, no TPM, no model_match).
+		if rl.QPM != nil || rl.Burst != nil || rl.TPM != nil || rl.ModelMatch != nil {
+			return fmt.Errorf("team_member rate_limit_policy %q: only concurrency is allowed on member layer", name)
+		}
+	}
+	for _, name := range m.QuotaPolicies {
+		qp, err := v.store.GetQuotaPolicy(ctx, name)
+		if err != nil {
+			return fmt.Errorf("team_member quota_policy %q not found: %w", name, err)
+		}
+		if err := v.checkBaseCurrency(qp); err != nil {
+			return fmt.Errorf("team_member quota_policy %q: %w", name, err)
+		}
+	}
 	return nil
 }
 
 func (v *Validator) ValidateVirtualKey(ctx context.Context, vk domain.VirtualKey) error {
+	if vk.PriorityOverride != "" && parsePriority(vk.PriorityOverride) == aigwv1.TrafficPriority_PRIORITY_UNSPECIFIED {
+		return fmt.Errorf("virtual_key: invalid priority_override %q", vk.PriorityOverride)
+	}
 	pb := &aigwv1.VirtualKeyConfig{
 		Name:     "vk/" + vk.KeyID,
 		KeyId:    vk.KeyID,
@@ -92,13 +178,25 @@ func (v *Validator) ValidateVirtualKey(ctx context.Context, vk domain.VirtualKey
 			SecretName: vk.VerifierSecretName,
 			Digest:     vk.VerifierDigest,
 		},
-		AllowedModels:   vk.AllowedModels,
-		AllowedRoutes:   vk.AllowedRoutes,
-		RateLimitPolicy: vk.RateLimitPolicy,
-		QuotaPolicy:     vk.QuotaPolicy,
+		AllowedModels:     vk.AllowedModels,
+		AllowedRoutes:     vk.AllowedRoutes,
+		RateLimitPolicies: vk.RateLimitPolicies,
+		PriorityOverride:  parsePriority(vk.PriorityOverride),
 	}
 	if err := aigwv1.ValidateVirtualKeyConfig(pb); err != nil {
 		return err
+	}
+	team, err := v.store.GetTeam(ctx, vk.TeamID)
+	if err != nil {
+		return fmt.Errorf("team %q not found: %w", vk.TeamID, err)
+	}
+	// VirtualKey priority_override MUST NOT exceed its Team's priority (lower rank = higher priority: P0 < P1 < P2).
+	if vk.PriorityOverride != "" {
+		teamPrio := effectivePriorityRank(parsePriority(team.Priority))
+		vkPrio := effectivePriorityRank(parsePriority(vk.PriorityOverride))
+		if vkPrio < teamPrio {
+			return fmt.Errorf("virtual_key: priority_override %q cannot exceed team priority %q", vk.PriorityOverride, team.Priority)
+		}
 	}
 	members, err := v.store.ListTeamMembers(ctx, vk.TeamID)
 	if err != nil {
@@ -114,6 +212,25 @@ func (v *Validator) ValidateVirtualKey(ctx context.Context, vk domain.VirtualKey
 	if !foundMember {
 		return fmt.Errorf("team_member %s/%s does not exist", vk.TeamID, vk.MemberID)
 	}
+	// Per-member max active VirtualKey cap (prevents key-spawning QPM bypass).
+	if vk.Status == "STATUS_ACTIVE" && v.policy.MaxActiveKeysPerMember > 0 {
+		if existingKeys, err := v.store.ListVirtualKeys(ctx, vk.TeamID); err == nil {
+			activeCount := 0
+			isExistingActive := false
+			for _, ek := range existingKeys {
+				if ek.MemberID != vk.MemberID || ek.Status != "STATUS_ACTIVE" {
+					continue
+				}
+				if ek.KeyID == vk.KeyID {
+					isExistingActive = true
+				}
+				activeCount++
+			}
+			if !isExistingActive && activeCount >= v.policy.MaxActiveKeysPerMember {
+				return fmt.Errorf("virtual_key: member %s/%s already has %d active keys (max %d)", vk.TeamID, vk.MemberID, activeCount, v.policy.MaxActiveKeysPerMember)
+			}
+		}
+	}
 	sec, err := v.store.GetSecret(ctx, vk.VerifierSecretName)
 	if err != nil {
 		return fmt.Errorf("verifier_secret_name %q not found: %w", vk.VerifierSecretName, err)
@@ -121,14 +238,14 @@ func (v *Validator) ValidateVirtualKey(ctx context.Context, vk domain.VirtualKey
 	if sec.Kind != domain.SecretKindGeneric {
 		return fmt.Errorf("verifier_secret_name %q must have kind GENERIC", vk.VerifierSecretName)
 	}
-	if vk.RateLimitPolicy != "" {
-		if _, err := v.store.GetRateLimitPolicy(ctx, vk.RateLimitPolicy); err != nil {
-			return fmt.Errorf("rate_limit_policy %q not found: %w", vk.RateLimitPolicy, err)
+	for _, name := range vk.RateLimitPolicies {
+		rl, err := v.store.GetRateLimitPolicy(ctx, name)
+		if err != nil {
+			return fmt.Errorf("virtual_key rate_limit_policy %q not found: %w", name, err)
 		}
-	}
-	if vk.QuotaPolicy != "" {
-		if _, err := v.store.GetQuotaPolicy(ctx, vk.QuotaPolicy); err != nil {
-			return fmt.Errorf("quota_policy %q not found: %w", vk.QuotaPolicy, err)
+		// VK layer allows: qpm/burst, concurrency; and TPM ONLY with model_match.
+		if rl.TPM != nil && (rl.ModelMatch == nil || (len(rl.ModelMatch.Models) == 0 && !rl.ModelMatch.PerModel)) {
+			return fmt.Errorf("virtual_key rate_limit_policy %q: tpm on virtual_key layer requires model_match", name)
 		}
 	}
 	return nil
@@ -325,35 +442,69 @@ func (v *Validator) ValidateFallbackPolicy(ctx context.Context, f domain.Fallbac
 }
 
 func (v *Validator) ValidateRateLimitPolicy(r domain.RateLimitPolicy) error {
+	if r.EnforcementMode != "" && parseEnforcementMode(r.EnforcementMode) == aigwv1.EnforcementMode_ENFORCEMENT_MODE_UNSPECIFIED {
+		return fmt.Errorf("rate_limit_policy: invalid enforcement_mode %q", r.EnforcementMode)
+	}
 	pb := &aigwv1.RateLimitPolicy{
-		Name:        r.Name,
-		Scope:       parseRLScope(r.Scope),
-		Qpm:         r.QPM,
-		Tpm:         r.TPM,
-		Concurrency: r.Concurrency,
-		FailureMode: parseFailureMode(r.FailureMode),
-		Estimation:  parseEstimation(r.Estimation),
-		Backend:     parseRLBackend(r.Backend),
+		Name:            r.Name,
+		Qpm:             r.QPM,
+		Burst:           r.Burst,
+		Tpm:             r.TPM,
+		Concurrency:     r.Concurrency,
+		FailureMode:     parseFailureMode(r.FailureMode),
+		Estimation:      parseEstimation(r.Estimation),
+		Backend:         parseRLBackend(r.Backend),
+		EnforcementMode: parseEnforcementMode(r.EnforcementMode),
 	}
 	if r.OperationTimeoutMs != nil {
 		pb.OperationTimeout = durationpb.New(time.Duration(*r.OperationTimeoutMs) * time.Millisecond)
+	}
+	if r.ModelMatch != nil {
+		pb.ModelMatch = &aigwv1.ModelMatch{
+			Models:     r.ModelMatch.Models,
+			BucketName: r.ModelMatch.BucketName,
+			PerModel:   r.ModelMatch.PerModel,
+		}
 	}
 	return aigwv1.ValidateRateLimitPolicy(pb)
 }
 
 func (v *Validator) ValidateQuotaPolicy(q domain.QuotaPolicy) error {
-	pb := &aigwv1.QuotaPolicy{
-		Name:           q.Name,
-		Period:         parseQuotaPeriod(q.Period),
-		Timezone:       q.Timezone,
-		Unit:           parseQuotaUnit(q.Unit),
-		Currency:       q.Currency,
-		HardLimit:      q.HardLimit,
-		SoftLimit:      q.SoftLimit,
-		MaxReservation: q.MaxReservation,
-		FailureMode:    parseFailureMode(q.FailureMode),
+	if q.EnforcementMode != "" && parseEnforcementMode(q.EnforcementMode) == aigwv1.EnforcementMode_ENFORCEMENT_MODE_UNSPECIFIED {
+		return fmt.Errorf("quota_policy: invalid enforcement_mode %q", q.EnforcementMode)
 	}
-	return aigwv1.ValidateQuotaPolicy(pb)
+	pb := &aigwv1.QuotaPolicy{
+		Name:                           q.Name,
+		Period:                         parseQuotaPeriod(q.Period),
+		Timezone:                       q.Timezone,
+		Unit:                           parseQuotaUnit(q.Unit),
+		Currency:                       q.Currency,
+		HardLimit:                      q.HardLimit,
+		SoftLimit:                      q.SoftLimit,
+		MaxReservation:                 q.MaxReservation,
+		FailureMode:                    parseFailureMode(q.FailureMode),
+		EnforcementMode:                parseEnforcementMode(q.EnforcementMode),
+		AllowBoundedOverdraftOnFailure: q.AllowBoundedOverdraftOnFailure,
+		TotalOverdraftBudget:           q.TotalOverdraftBudget,
+	}
+	if err := aigwv1.ValidateQuotaPolicy(pb); err != nil {
+		return err
+	}
+	return v.checkBaseCurrency(&q)
+}
+
+func (v *Validator) checkBaseCurrency(q *domain.QuotaPolicy) error {
+	if q == nil || parseQuotaUnit(q.Unit) != aigwv1.QuotaPolicy_UNIT_MICROS {
+		return nil
+	}
+	base := strings.ToUpper(strings.TrimSpace(v.policy.BaseCurrency))
+	if base == "" {
+		base = aigw.DefaultBaseCurrency
+	}
+	if !strings.EqualFold(q.Currency, base) {
+		return fmt.Errorf("quota_policy %q: currency %q must equal base currency %q", q.Name, q.Currency, base)
+	}
+	return nil
 }
 
 func (v *Validator) ValidateRouteConfig(ctx context.Context, rc domain.RouteConfig) error {
@@ -382,13 +533,12 @@ func (v *Validator) ValidateRouteConfig(ctx context.Context, rc domain.RouteConf
 				mrs = append(mrs, &aigwv1.ModelRoute{Model: mr.Model, ProviderPool: mr.ProviderPool})
 			}
 			pb := &aigwv1.AiRouteConfig{
-				ProviderPool:    r.AI.ProviderPool,
-				FallbackPolicy:  r.AI.FallbackPolicy,
-				RateLimitPolicy: r.AI.RateLimitPolicy,
-				QuotaPolicy:     r.AI.QuotaPolicy,
-				ModelRoutes:     mrs,
-				UpstreamModel:   r.AI.UpstreamModel,
-				AllowStreaming:  r.AI.AllowStreaming,
+				ProviderPool:      r.AI.ProviderPool,
+				FallbackPolicy:    r.AI.FallbackPolicy,
+				RateLimitPolicies: r.AI.RateLimitPolicies,
+				ModelRoutes:       mrs,
+				UpstreamModel:     r.AI.UpstreamModel,
+				AllowStreaming:    r.AI.AllowStreaming,
 			}
 			if err := aigwv1.ValidateAiRouteConfig(pb); err != nil {
 				return fmt.Errorf("virtual_hosts[%d].routes[%d]: %w", i, j, err)
@@ -410,14 +560,14 @@ func (v *Validator) ValidateRouteConfig(ctx context.Context, rc domain.RouteConf
 					return fmt.Errorf("route %q: fallback_policy %q not found", r.Name, r.AI.FallbackPolicy)
 				}
 			}
-			if r.AI.RateLimitPolicy != "" {
-				if _, err := v.store.GetRateLimitPolicy(ctx, r.AI.RateLimitPolicy); err != nil {
-					return fmt.Errorf("route %q: rate_limit_policy %q not found", r.Name, r.AI.RateLimitPolicy)
+			for _, rlName := range r.AI.RateLimitPolicies {
+				rl, err := v.store.GetRateLimitPolicy(ctx, rlName)
+				if err != nil {
+					return fmt.Errorf("route %q: rate_limit_policy %q not found", r.Name, rlName)
 				}
-			}
-			if r.AI.QuotaPolicy != "" {
-				if _, err := v.store.GetQuotaPolicy(ctx, r.AI.QuotaPolicy); err != nil {
-					return fmt.Errorf("route %q: quota_policy %q not found", r.Name, r.AI.QuotaPolicy)
+				// Route layer allows ONLY qpm/burst and concurrency (no TPM, no model_match).
+				if rl.TPM != nil || rl.ModelMatch != nil {
+					return fmt.Errorf("route %q: rate_limit_policy %q: only qpm/burst and concurrency are allowed on route layer", r.Name, rlName)
 				}
 			}
 		}
@@ -630,13 +780,6 @@ func parseFallbackTrigger(s string) aigwv1.FallbackTrigger {
 	return aigwv1.FallbackTrigger_TRIGGER_UNSPECIFIED
 }
 
-func parseRLScope(s string) aigwv1.RateLimitPolicy_Scope {
-	if v, ok := aigwv1.RateLimitPolicy_Scope_value[s]; ok {
-		return aigwv1.RateLimitPolicy_Scope(v)
-	}
-	return aigwv1.RateLimitPolicy_SCOPE_UNSPECIFIED
-}
-
 func parseRLBackend(s string) aigwv1.RateLimitPolicy_Backend {
 	if v, ok := aigwv1.RateLimitPolicy_Backend_value[s]; ok {
 		return aigwv1.RateLimitPolicy_Backend(v)
@@ -670,4 +813,54 @@ func parseQuotaUnit(s string) aigwv1.QuotaPolicy_Unit {
 		return aigwv1.QuotaPolicy_Unit(v)
 	}
 	return aigwv1.QuotaPolicy_UNIT_UNSPECIFIED
+}
+
+func parseEnforcementMode(s string) aigwv1.EnforcementMode {
+	if v, ok := aigwv1.EnforcementMode_value[s]; ok {
+		return aigwv1.EnforcementMode(v)
+	}
+	switch strings.ToUpper(strings.TrimSpace(s)) {
+	case "ENFORCE":
+		return aigwv1.EnforcementMode_ENFORCEMENT_ENFORCE
+	case "SHADOW":
+		return aigwv1.EnforcementMode_ENFORCEMENT_SHADOW
+	}
+	return aigwv1.EnforcementMode_ENFORCEMENT_MODE_UNSPECIFIED
+}
+
+func parsePriority(s string) aigwv1.TrafficPriority {
+	if v, ok := aigwv1.TrafficPriority_value[s]; ok {
+		return aigwv1.TrafficPriority(v)
+	}
+	switch strings.ToUpper(strings.TrimSpace(s)) {
+	case "P0", "P0_CRITICAL":
+		return aigwv1.TrafficPriority_PRIORITY_P0_CRITICAL
+	case "P1", "P1_NORMAL":
+		return aigwv1.TrafficPriority_PRIORITY_P1_NORMAL
+	case "P2", "P2_BATCH":
+		return aigwv1.TrafficPriority_PRIORITY_P2_BATCH
+	}
+	return aigwv1.TrafficPriority_PRIORITY_UNSPECIFIED
+}
+
+func parseTeamStatus(s string) aigwv1.Status {
+	switch strings.ToUpper(strings.TrimSpace(s)) {
+	case "ACTIVE", "STATUS_ACTIVE":
+		return aigwv1.Status_STATUS_ACTIVE
+	case "DISABLED", "STATUS_DISABLED":
+		return aigwv1.Status_STATUS_DISABLED
+	default:
+		return aigwv1.Status_STATUS_UNSPECIFIED
+	}
+}
+
+func effectivePriorityRank(p aigwv1.TrafficPriority) int {
+	switch p {
+	case aigwv1.TrafficPriority_PRIORITY_P0_CRITICAL:
+		return 0
+	case aigwv1.TrafficPriority_PRIORITY_P2_BATCH:
+		return 2
+	default:
+		return 1
+	}
 }

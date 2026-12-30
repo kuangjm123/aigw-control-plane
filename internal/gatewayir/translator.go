@@ -78,8 +78,7 @@ type HTTPRouteFilter struct {
 	RemoveHeaders      []string          `json:"remove_headers,omitempty"`
 	AIProviderPool     string            `json:"ai_provider_pool,omitempty"`
 	AIFallbackPolicy   string            `json:"ai_fallback_policy,omitempty"`
-	AIRateLimitPolicy  string            `json:"ai_rate_limit_policy,omitempty"`
-	AIQuotaPolicy      string            `json:"ai_quota_policy,omitempty"`
+	AIRateLimitPolicies []string         `json:"ai_rate_limit_policies,omitempty"`
 	AIAllowStreaming   bool              `json:"ai_allow_streaming,omitempty"`
 }
 
@@ -453,18 +452,23 @@ func aiExtFromAnnotations(ann map[string]string) *domain.AIRouteExtension {
 	}
 	pool := ann["aigw.govoy.io/provider-pool"]
 	fb := ann["aigw.govoy.io/fallback-policy"]
-	rl := ann["aigw.govoy.io/rate-limit-policy"]
-	quota := ann["aigw.govoy.io/quota-policy"]
+	var rls []string
+	if raw := strings.TrimSpace(ann["aigw.govoy.io/rate-limit-policies"]); raw != "" {
+		for _, p := range strings.Split(raw, ",") {
+			if p = strings.TrimSpace(p); p != "" {
+				rls = append(rls, p)
+			}
+		}
+	}
 	stream, _ := strconv.ParseBool(ann["aigw.govoy.io/allow-streaming"])
-	if pool == "" && fb == "" && rl == "" && quota == "" && !stream {
+	if pool == "" && fb == "" && len(rls) == 0 && !stream {
 		return nil
 	}
 	return &domain.AIRouteExtension{
-		ProviderPool:    pool,
-		FallbackPolicy:  fb,
-		RateLimitPolicy: rl,
-		QuotaPolicy:     quota,
-		AllowStreaming:  stream,
+		ProviderPool:      pool,
+		FallbackPolicy:    fb,
+		RateLimitPolicies: rls,
+		AllowStreaming:    stream,
 	}
 }
 
@@ -532,11 +536,8 @@ func applyFilters(rt *domain.Route, filters []HTTPRouteFilter) {
 			if f.AIFallbackPolicy != "" {
 				rt.AI.FallbackPolicy = f.AIFallbackPolicy
 			}
-			if f.AIRateLimitPolicy != "" {
-				rt.AI.RateLimitPolicy = f.AIRateLimitPolicy
-			}
-			if f.AIQuotaPolicy != "" {
-				rt.AI.QuotaPolicy = f.AIQuotaPolicy
+			if len(f.AIRateLimitPolicies) > 0 {
+				rt.AI.RateLimitPolicies = append([]string(nil), f.AIRateLimitPolicies...)
 			}
 			if f.AIAllowStreaming {
 				rt.AI.AllowStreaming = true

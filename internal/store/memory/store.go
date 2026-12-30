@@ -115,16 +115,23 @@ func (s *Store) snapshotBundleLocked(rev int64) *domain.FullConfigBundle {
 		SecretVersions: make(map[string]domain.SecretVersion, len(s.secrets)),
 	}
 	for _, t := range s.teams {
-		b.Teams = append(b.Teams, t)
+		cp := t
+		cp.RateLimitPolicies = append([]string(nil), t.RateLimitPolicies...)
+		cp.QuotaPolicies = append([]string(nil), t.QuotaPolicies...)
+		b.Teams = append(b.Teams, cp)
 	}
 	for _, m := range s.members {
-		b.TeamMembers = append(b.TeamMembers, m)
+		cp := m
+		cp.RateLimitPolicies = append([]string(nil), m.RateLimitPolicies...)
+		cp.QuotaPolicies = append([]string(nil), m.QuotaPolicies...)
+		b.TeamMembers = append(b.TeamMembers, cp)
 	}
 	for _, vk := range s.virtualKeys {
 		cp := vk
 		cp.VerifierDigest = append([]byte(nil), vk.VerifierDigest...)
 		cp.AllowedModels = append([]string(nil), vk.AllowedModels...)
 		cp.AllowedRoutes = append([]string(nil), vk.AllowedRoutes...)
+		cp.RateLimitPolicies = append([]string(nil), vk.RateLimitPolicies...)
 		b.VirtualKeys = append(b.VirtualKeys, cp)
 	}
 	for name, sec := range s.secrets {
@@ -155,7 +162,13 @@ func (s *Store) snapshotBundleLocked(rev int64) *domain.FullConfigBundle {
 		b.FallbackPolicies = append(b.FallbackPolicies, cp)
 	}
 	for _, r := range s.rateLimits {
-		b.RateLimitPolicies = append(b.RateLimitPolicies, r)
+		cp := r
+		if r.ModelMatch != nil {
+			mm := *r.ModelMatch
+			mm.Models = append([]string(nil), r.ModelMatch.Models...)
+			cp.ModelMatch = &mm
+		}
+		b.RateLimitPolicies = append(b.RateLimitPolicies, cp)
 	}
 	for _, q := range s.quotas {
 		b.QuotaPolicies = append(b.QuotaPolicies, q)
@@ -195,6 +208,7 @@ func cloneRouteConfig(rc domain.RouteConfig) domain.RouteConfig {
 					if rt.AI != nil {
 						aiCopy := *rt.AI
 						aiCopy.ModelRoutes = append([]domain.ModelRoute(nil), rt.AI.ModelRoutes...)
+						aiCopy.RateLimitPolicies = append([]string(nil), rt.AI.RateLimitPolicies...)
 						rcp.AI = &aiCopy
 					}
 					vcp.Routes[j] = rcp

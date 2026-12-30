@@ -328,7 +328,8 @@ type queryable interface {
 
 func queryTeams(ctx context.Context, q queryable) ([]domain.Team, error) {
 	rows, err := q.QueryContext(ctx, `
-		SELECT team_id, display_name, status, default_rate_limit_policy, default_quota_policy,
+		SELECT team_id, display_name, status, COALESCE(priority,'PRIORITY_P1_NORMAL'),
+		       rate_limit_policies, quota_policies,
 		       source, source_ref, version, created_at, updated_at
 		FROM teams ORDER BY team_id
 	`)
@@ -339,10 +340,14 @@ func queryTeams(ctx context.Context, q queryable) ([]domain.Team, error) {
 	var out []domain.Team
 	for rows.Next() {
 		var t domain.Team
-		if err := rows.Scan(&t.TeamID, &t.DisplayName, &t.Status, &t.DefaultRateLimitPolicy, &t.DefaultQuotaPolicy,
+		var rls, qs pgTextArray
+		if err := rows.Scan(&t.TeamID, &t.DisplayName, &t.Status, &t.Priority,
+			&rls, &qs,
 			&t.Source, &t.SourceRef, &t.Version, &t.CreatedAt, &t.UpdatedAt); err != nil {
 			return nil, err
 		}
+		t.RateLimitPolicies = []string(rls)
+		t.QuotaPolicies = []string(qs)
 		out = append(out, t)
 	}
 	return out, rows.Err()
@@ -354,11 +359,14 @@ func (s *Store) ListTeams(ctx context.Context) ([]domain.Team, error) {
 
 func (s *Store) GetTeam(ctx context.Context, teamID string) (*domain.Team, error) {
 	var t domain.Team
+	var rls, qs pgTextArray
 	err := s.db.QueryRowContext(ctx, `
-		SELECT team_id, display_name, status, default_rate_limit_policy, default_quota_policy,
+		SELECT team_id, display_name, status, COALESCE(priority,'PRIORITY_P1_NORMAL'),
+		       rate_limit_policies, quota_policies,
 		       source, source_ref, version, created_at, updated_at
 		FROM teams WHERE team_id = $1
-	`, teamID).Scan(&t.TeamID, &t.DisplayName, &t.Status, &t.DefaultRateLimitPolicy, &t.DefaultQuotaPolicy,
+	`, teamID).Scan(&t.TeamID, &t.DisplayName, &t.Status, &t.Priority,
+		&rls, &qs,
 		&t.Source, &t.SourceRef, &t.Version, &t.CreatedAt, &t.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, store.ErrNotFound
@@ -366,6 +374,8 @@ func (s *Store) GetTeam(ctx context.Context, teamID string) (*domain.Team, error
 	if err != nil {
 		return nil, err
 	}
+	t.RateLimitPolicies = []string(rls)
+	t.QuotaPolicies = []string(qs)
 	return &t, nil
 }
 
@@ -378,20 +388,25 @@ func (s *Store) UpsertTeam(ctx context.Context, t domain.Team, actor string) (*d
 	if t.Source == "" {
 		t.Source = "UI_API"
 	}
+	if t.Priority == "" {
+		t.Priority = "PRIORITY_P1_NORMAL"
+	}
 	err = tx.QueryRowContext(ctx, `
-		INSERT INTO teams (team_id, display_name, status, default_rate_limit_policy, default_quota_policy, source, source_ref, version)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,1)
+		INSERT INTO teams (team_id, display_name, status, priority, rate_limit_policies, quota_policies, source, source_ref, version)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,1)
 		ON CONFLICT (team_id) DO UPDATE SET
 			display_name = EXCLUDED.display_name,
 			status = EXCLUDED.status,
-			default_rate_limit_policy = EXCLUDED.default_rate_limit_policy,
-			default_quota_policy = EXCLUDED.default_quota_policy,
+			priority = EXCLUDED.priority,
+			rate_limit_policies = EXCLUDED.rate_limit_policies,
+			quota_policies = EXCLUDED.quota_policies,
 			source = EXCLUDED.source,
 			source_ref = EXCLUDED.source_ref,
 			version = teams.version + 1,
 			updated_at = NOW()
 		RETURNING version, created_at, updated_at
-	`, t.TeamID, t.DisplayName, t.Status, t.DefaultRateLimitPolicy, t.DefaultQuotaPolicy, t.Source, t.SourceRef).
+	`, t.TeamID, t.DisplayName, t.Status, t.Priority, nonNilStrings(t.RateLimitPolicies), nonNilStrings(t.QuotaPolicies),
+		t.Source, t.SourceRef).
 		Scan(&t.Version, &t.CreatedAt, &t.UpdatedAt)
 	if err != nil {
 		return nil, err
@@ -430,12 +445,14 @@ func queryTeamMembers(ctx context.Context, q queryable, teamID string) ([]domain
 	)
 	if teamID == "" {
 		rows, err = q.QueryContext(ctx, `
-			SELECT team_id, member_id, COALESCE(user_id,''), role, status, source, source_ref, version, created_at, updated_at
+			SELECT team_id, member_id, COALESCE(user_id,''), role, status,
+			       rate_limit_policies, quota_policies, source, source_ref, version, created_at, updated_at
 			FROM team_members ORDER BY team_id, member_id
 		`)
 	} else {
 		rows, err = q.QueryContext(ctx, `
-			SELECT team_id, member_id, COALESCE(user_id,''), role, status, source, source_ref, version, created_at, updated_at
+			SELECT team_id, member_id, COALESCE(user_id,''), role, status,
+			       rate_limit_policies, quota_policies, source, source_ref, version, created_at, updated_at
 			FROM team_members WHERE team_id = $1 ORDER BY member_id
 		`, teamID)
 	}
@@ -446,9 +463,13 @@ func queryTeamMembers(ctx context.Context, q queryable, teamID string) ([]domain
 	var out []domain.TeamMember
 	for rows.Next() {
 		var m domain.TeamMember
-		if err := rows.Scan(&m.TeamID, &m.MemberID, &m.UserID, &m.Role, &m.Status, &m.Source, &m.SourceRef, &m.Version, &m.CreatedAt, &m.UpdatedAt); err != nil {
+		var rls, qs pgTextArray
+		if err := rows.Scan(&m.TeamID, &m.MemberID, &m.UserID, &m.Role, &m.Status,
+			&rls, &qs, &m.Source, &m.SourceRef, &m.Version, &m.CreatedAt, &m.UpdatedAt); err != nil {
 			return nil, err
 		}
+		m.RateLimitPolicies = []string(rls)
+		m.QuotaPolicies = []string(qs)
 		out = append(out, m)
 	}
 	return out, rows.Err()
@@ -468,18 +489,20 @@ func (s *Store) UpsertTeamMember(ctx context.Context, m domain.TeamMember, actor
 		m.Source = "UI_API"
 	}
 	err = tx.QueryRowContext(ctx, `
-		INSERT INTO team_members (team_id, member_id, user_id, role, status, source, source_ref, version)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,1)
+		INSERT INTO team_members (team_id, member_id, user_id, role, status, rate_limit_policies, quota_policies, source, source_ref, version)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,1)
 		ON CONFLICT (team_id, member_id) DO UPDATE SET
 			user_id = EXCLUDED.user_id,
 			role = EXCLUDED.role,
 			status = EXCLUDED.status,
+			rate_limit_policies = EXCLUDED.rate_limit_policies,
+			quota_policies = EXCLUDED.quota_policies,
 			source = EXCLUDED.source,
 			source_ref = EXCLUDED.source_ref,
 			version = team_members.version + 1,
 			updated_at = NOW()
 		RETURNING version, created_at, updated_at
-	`, m.TeamID, m.MemberID, m.UserID, m.Role, m.Status, m.Source, m.SourceRef).
+	`, m.TeamID, m.MemberID, m.UserID, m.Role, m.Status, nonNilStrings(m.RateLimitPolicies), nonNilStrings(m.QuotaPolicies), m.Source, m.SourceRef).
 		Scan(&m.Version, &m.CreatedAt, &m.UpdatedAt)
 	if err != nil {
 		return nil, err
@@ -520,7 +543,8 @@ func queryVirtualKeys(ctx context.Context, q queryable, teamID string, includeDi
 		SELECT key_id, display_name, team_id, member_id, status, verifier_algorithm, verifier_version,
 		       verifier_secret_name, verifier_digest, COALESCE(token_key_id,''), token_nonce, token_ciphertext,
 		       allowed_models, allowed_routes,
-		       COALESCE(rate_limit_policy,''), COALESCE(quota_policy,''), expires_at, version, created_at, updated_at
+		       rate_limit_policies, COALESCE(priority_override,''),
+		       expires_at, version, created_at, updated_at
 		FROM virtual_keys`
 	if teamID != "" {
 		rows, err = q.QueryContext(ctx, query+` WHERE team_id = $1 ORDER BY key_id`, teamID)
@@ -537,16 +561,18 @@ func queryVirtualKeys(ctx context.Context, q queryable, teamID string, includeDi
 		var digest, tokNonce, tokCT []byte
 		var tokKeyID string
 		var exp sql.NullTime
-		var allowedModels, allowedRoutes pgTextArray
+		var allowedModels, allowedRoutes, rlPols pgTextArray
 		if err := rows.Scan(&vk.KeyID, &vk.DisplayName, &vk.TeamID, &vk.MemberID, &vk.Status,
 			&vk.VerifierAlgorithm, &vk.VerifierVersion, &vk.VerifierSecretName, &digest,
 			&tokKeyID, &tokNonce, &tokCT,
-			&allowedModels, &allowedRoutes, &vk.RateLimitPolicy, &vk.QuotaPolicy,
+			&allowedModels, &allowedRoutes,
+			&rlPols, &vk.PriorityOverride,
 			&exp, &vk.Version, &vk.CreatedAt, &vk.UpdatedAt); err != nil {
 			return nil, err
 		}
 		vk.AllowedModels = []string(allowedModels)
 		vk.AllowedRoutes = []string(allowedRoutes)
+		vk.RateLimitPolicies = []string(rlPols)
 		vk.HasTokenVault = len(tokCT) > 0
 		if includeDigest {
 			vk.VerifierDigest = digest
@@ -567,20 +593,23 @@ func (s *Store) ListVirtualKeys(ctx context.Context, teamID string) ([]domain.Vi
 func (s *Store) GetVirtualKey(ctx context.Context, keyID string) (*domain.VirtualKey, error) {
 	var vk domain.VirtualKey
 	var exp sql.NullTime
-	var allowedModels, allowedRoutes pgTextArray
+	var allowedModels, allowedRoutes, rlPols pgTextArray
 	err := s.db.QueryRowContext(ctx, `
 		SELECT key_id, display_name, team_id, member_id, status, verifier_algorithm, verifier_version,
 		       verifier_secret_name, verifier_digest, COALESCE(token_key_id,''), token_nonce, token_ciphertext,
 		       allowed_models, allowed_routes,
-		       COALESCE(rate_limit_policy,''), COALESCE(quota_policy,''), expires_at, version, created_at, updated_at
+		       rate_limit_policies, COALESCE(priority_override,''),
+		       expires_at, version, created_at, updated_at
 		FROM virtual_keys WHERE key_id = $1
 	`, keyID).Scan(&vk.KeyID, &vk.DisplayName, &vk.TeamID, &vk.MemberID, &vk.Status,
 		&vk.VerifierAlgorithm, &vk.VerifierVersion, &vk.VerifierSecretName, &vk.VerifierDigest,
 		&vk.TokenKeyID, &vk.TokenNonce, &vk.TokenCiphertext,
-		&allowedModels, &allowedRoutes, &vk.RateLimitPolicy, &vk.QuotaPolicy,
+		&allowedModels, &allowedRoutes,
+		&rlPols, &vk.PriorityOverride,
 		&exp, &vk.Version, &vk.CreatedAt, &vk.UpdatedAt)
 	vk.AllowedModels = []string(allowedModels)
 	vk.AllowedRoutes = []string(allowedRoutes)
+	vk.RateLimitPolicies = []string(rlPols)
 	vk.HasTokenVault = len(vk.TokenCiphertext) > 0
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, store.ErrNotFound
@@ -613,7 +642,7 @@ func (s *Store) UpsertVirtualKey(ctx context.Context, vk domain.VirtualKey, acto
 		INSERT INTO virtual_keys (
 			key_id, display_name, team_id, member_id, status, verifier_algorithm, verifier_version,
 			verifier_secret_name, verifier_digest, token_key_id, token_nonce, token_ciphertext,
-			allowed_models, allowed_routes, rate_limit_policy, quota_policy, expires_at, version
+			allowed_models, allowed_routes, rate_limit_policies, priority_override, expires_at, version
 		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,1)
 		ON CONFLICT (key_id) DO UPDATE SET
 			display_name = EXCLUDED.display_name,
@@ -627,8 +656,8 @@ func (s *Store) UpsertVirtualKey(ctx context.Context, vk domain.VirtualKey, acto
 			token_ciphertext = CASE WHEN EXCLUDED.token_ciphertext IS NOT NULL THEN EXCLUDED.token_ciphertext ELSE virtual_keys.token_ciphertext END,
 			allowed_models = EXCLUDED.allowed_models,
 			allowed_routes = EXCLUDED.allowed_routes,
-			rate_limit_policy = EXCLUDED.rate_limit_policy,
-			quota_policy = EXCLUDED.quota_policy,
+			rate_limit_policies = EXCLUDED.rate_limit_policies,
+			priority_override = EXCLUDED.priority_override,
 			expires_at = EXCLUDED.expires_at,
 			version = virtual_keys.version + 1,
 			updated_at = NOW()
@@ -636,7 +665,7 @@ func (s *Store) UpsertVirtualKey(ctx context.Context, vk domain.VirtualKey, acto
 	`, vk.KeyID, vk.DisplayName, vk.TeamID, vk.MemberID, vk.Status, vk.VerifierAlgorithm, vk.VerifierVersion,
 		vk.VerifierSecretName, vk.VerifierDigest, vk.TokenKeyID, vk.TokenNonce, vk.TokenCiphertext,
 		nonNilStrings(vk.AllowedModels), nonNilStrings(vk.AllowedRoutes),
-		nullableStr(vk.RateLimitPolicy), nullableStr(vk.QuotaPolicy), vk.ExpiresAt).
+		nonNilStrings(vk.RateLimitPolicies), vk.PriorityOverride, vk.ExpiresAt).
 		Scan(&vk.Version, &vk.CreatedAt, &vk.UpdatedAt, &vk.HasTokenVault)
 	if err != nil {
 		return nil, err
@@ -1225,8 +1254,9 @@ func (s *Store) DeleteFallbackPolicy(ctx context.Context, name, actor string) er
 
 func queryRateLimits(ctx context.Context, q queryable) ([]domain.RateLimitPolicy, error) {
 	rows, err := q.QueryContext(ctx, `
-		SELECT name, scope, qpm, tpm, concurrency, failure_mode, operation_timeout_ms,
-		       estimation, backend, source, source_ref, version, created_at, updated_at
+		SELECT name, qpm, burst, tpm, concurrency, failure_mode, operation_timeout_ms,
+		       estimation, backend, model_match_json, COALESCE(enforcement_mode,'ENFORCEMENT_ENFORCE'),
+		       source, source_ref, version, created_at, updated_at
 		FROM rate_limit_policies ORDER BY name
 	`)
 	if err != nil {
@@ -1236,15 +1266,20 @@ func queryRateLimits(ctx context.Context, q queryable) ([]domain.RateLimitPolicy
 	var out []domain.RateLimitPolicy
 	for rows.Next() {
 		var r domain.RateLimitPolicy
-		var qpm, tpm, opMs sql.NullInt64
+		var qpm, burst, tpm, opMs sql.NullInt64
 		var conc sql.NullInt32
-		if err := rows.Scan(&r.Name, &r.Scope, &qpm, &tpm, &conc, &r.FailureMode, &opMs,
-			&r.Estimation, &r.Backend, &r.Source, &r.SourceRef, &r.Version, &r.CreatedAt, &r.UpdatedAt); err != nil {
+		var mmRaw []byte
+		if err := rows.Scan(&r.Name, &qpm, &burst, &tpm, &conc, &r.FailureMode, &opMs,
+			&r.Estimation, &r.Backend, &mmRaw, &r.EnforcementMode, &r.Source, &r.SourceRef, &r.Version, &r.CreatedAt, &r.UpdatedAt); err != nil {
 			return nil, err
 		}
 		if qpm.Valid {
 			v := uint64(qpm.Int64)
 			r.QPM = &v
+		}
+		if burst.Valid {
+			v := uint64(burst.Int64)
+			r.Burst = &v
 		}
 		if tpm.Valid {
 			v := uint64(tpm.Int64)
@@ -1258,6 +1293,12 @@ func queryRateLimits(ctx context.Context, q queryable) ([]domain.RateLimitPolicy
 			v := opMs.Int64
 			r.OperationTimeoutMs = &v
 		}
+		if len(mmRaw) > 0 && string(mmRaw) != "null" {
+			var mm domain.ModelMatch
+			if json.Unmarshal(mmRaw, &mm) == nil {
+				r.ModelMatch = &mm
+			}
+		}
 		out = append(out, r)
 	}
 	return out, rows.Err()
@@ -1269,14 +1310,16 @@ func (s *Store) ListRateLimitPolicies(ctx context.Context) ([]domain.RateLimitPo
 
 func (s *Store) GetRateLimitPolicy(ctx context.Context, name string) (*domain.RateLimitPolicy, error) {
 	var r domain.RateLimitPolicy
-	var qpm, tpm, opMs sql.NullInt64
+	var qpm, burst, tpm, opMs sql.NullInt64
 	var conc sql.NullInt32
+	var mmRaw []byte
 	err := s.db.QueryRowContext(ctx, `
-		SELECT name, scope, qpm, tpm, concurrency, failure_mode, operation_timeout_ms,
-		       estimation, backend, source, source_ref, version, created_at, updated_at
+		SELECT name, qpm, burst, tpm, concurrency, failure_mode, operation_timeout_ms,
+		       estimation, backend, model_match_json, COALESCE(enforcement_mode,'ENFORCEMENT_ENFORCE'),
+		       source, source_ref, version, created_at, updated_at
 		FROM rate_limit_policies WHERE name = $1
-	`, name).Scan(&r.Name, &r.Scope, &qpm, &tpm, &conc, &r.FailureMode, &opMs,
-		&r.Estimation, &r.Backend, &r.Source, &r.SourceRef, &r.Version, &r.CreatedAt, &r.UpdatedAt)
+	`, name).Scan(&r.Name, &qpm, &burst, &tpm, &conc, &r.FailureMode, &opMs,
+		&r.Estimation, &r.Backend, &mmRaw, &r.EnforcementMode, &r.Source, &r.SourceRef, &r.Version, &r.CreatedAt, &r.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, store.ErrNotFound
 	}
@@ -1286,6 +1329,10 @@ func (s *Store) GetRateLimitPolicy(ctx context.Context, name string) (*domain.Ra
 	if qpm.Valid {
 		v := uint64(qpm.Int64)
 		r.QPM = &v
+	}
+	if burst.Valid {
+		v := uint64(burst.Int64)
+		r.Burst = &v
 	}
 	if tpm.Valid {
 		v := uint64(tpm.Int64)
@@ -1299,6 +1346,12 @@ func (s *Store) GetRateLimitPolicy(ctx context.Context, name string) (*domain.Ra
 		v := opMs.Int64
 		r.OperationTimeoutMs = &v
 	}
+	if len(mmRaw) > 0 && string(mmRaw) != "null" {
+		var mm domain.ModelMatch
+		if json.Unmarshal(mmRaw, &mm) == nil {
+			r.ModelMatch = &mm
+		}
+	}
 	return &r, nil
 }
 
@@ -1311,25 +1364,35 @@ func (s *Store) UpsertRateLimitPolicy(ctx context.Context, r domain.RateLimitPol
 	if r.Source == "" {
 		r.Source = "UI_API"
 	}
+	if r.EnforcementMode == "" {
+		r.EnforcementMode = "ENFORCEMENT_ENFORCE"
+	}
+	var mmJSON []byte
+	if r.ModelMatch != nil {
+		mmJSON, _ = json.Marshal(r.ModelMatch)
+	}
 	err = tx.QueryRowContext(ctx, `
 		INSERT INTO rate_limit_policies (
-			name, scope, qpm, tpm, concurrency, failure_mode, operation_timeout_ms, estimation, backend, source, source_ref, version
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,1)
+			name, qpm, burst, tpm, concurrency, failure_mode, operation_timeout_ms, estimation, backend, model_match_json, enforcement_mode, source, source_ref, version
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,1)
 		ON CONFLICT (name) DO UPDATE SET
-			scope = EXCLUDED.scope,
 			qpm = EXCLUDED.qpm,
+			burst = EXCLUDED.burst,
 			tpm = EXCLUDED.tpm,
 			concurrency = EXCLUDED.concurrency,
 			failure_mode = EXCLUDED.failure_mode,
 			operation_timeout_ms = EXCLUDED.operation_timeout_ms,
 			estimation = EXCLUDED.estimation,
 			backend = EXCLUDED.backend,
+			model_match_json = EXCLUDED.model_match_json,
+			enforcement_mode = EXCLUDED.enforcement_mode,
 			source = EXCLUDED.source,
 			source_ref = EXCLUDED.source_ref,
 			version = rate_limit_policies.version + 1,
 			updated_at = NOW()
 		RETURNING version, created_at, updated_at
-	`, r.Name, r.Scope, r.QPM, r.TPM, r.Concurrency, r.FailureMode, r.OperationTimeoutMs, r.Estimation, r.Backend, r.Source, r.SourceRef).
+	`, r.Name, r.QPM, r.Burst, r.TPM, r.Concurrency, r.FailureMode, r.OperationTimeoutMs, r.Estimation, r.Backend,
+		nullableStr(string(mmJSON)), r.EnforcementMode, r.Source, r.SourceRef).
 		Scan(&r.Version, &r.CreatedAt, &r.UpdatedAt)
 	if err != nil {
 		return nil, err
@@ -1364,7 +1427,9 @@ func (s *Store) DeleteRateLimitPolicy(ctx context.Context, name, actor string) e
 func queryQuotas(ctx context.Context, q queryable) ([]domain.QuotaPolicy, error) {
 	rows, err := q.QueryContext(ctx, `
 		SELECT name, period, timezone, unit, currency, hard_limit, soft_limit, max_reservation,
-		       failure_mode, source, source_ref, version, created_at, updated_at
+		       failure_mode, COALESCE(enforcement_mode,'ENFORCEMENT_ENFORCE'),
+		       allow_bounded_overdraft_on_failure, total_overdraft_budget,
+		       source, source_ref, version, created_at, updated_at
 		FROM quota_policies ORDER BY name
 	`)
 	if err != nil {
@@ -1374,14 +1439,20 @@ func queryQuotas(ctx context.Context, q queryable) ([]domain.QuotaPolicy, error)
 	var out []domain.QuotaPolicy
 	for rows.Next() {
 		var qp domain.QuotaPolicy
-		var soft sql.NullInt64
+		var soft, overdraft sql.NullInt64
 		if err := rows.Scan(&qp.Name, &qp.Period, &qp.Timezone, &qp.Unit, &qp.Currency, &qp.HardLimit,
-			&soft, &qp.MaxReservation, &qp.FailureMode, &qp.Source, &qp.SourceRef, &qp.Version, &qp.CreatedAt, &qp.UpdatedAt); err != nil {
+			&soft, &qp.MaxReservation, &qp.FailureMode, &qp.EnforcementMode,
+			&qp.AllowBoundedOverdraftOnFailure, &overdraft,
+			&qp.Source, &qp.SourceRef, &qp.Version, &qp.CreatedAt, &qp.UpdatedAt); err != nil {
 			return nil, err
 		}
 		if soft.Valid {
 			v := uint64(soft.Int64)
 			qp.SoftLimit = &v
+		}
+		if overdraft.Valid {
+			v := uint64(overdraft.Int64)
+			qp.TotalOverdraftBudget = &v
 		}
 		out = append(out, qp)
 	}
@@ -1394,13 +1465,17 @@ func (s *Store) ListQuotaPolicies(ctx context.Context) ([]domain.QuotaPolicy, er
 
 func (s *Store) GetQuotaPolicy(ctx context.Context, name string) (*domain.QuotaPolicy, error) {
 	var qp domain.QuotaPolicy
-	var soft sql.NullInt64
+	var soft, overdraft sql.NullInt64
 	err := s.db.QueryRowContext(ctx, `
 		SELECT name, period, timezone, unit, currency, hard_limit, soft_limit, max_reservation,
-		       failure_mode, source, source_ref, version, created_at, updated_at
+		       failure_mode, COALESCE(enforcement_mode,'ENFORCEMENT_ENFORCE'),
+		       allow_bounded_overdraft_on_failure, total_overdraft_budget,
+		       source, source_ref, version, created_at, updated_at
 		FROM quota_policies WHERE name = $1
 	`, name).Scan(&qp.Name, &qp.Period, &qp.Timezone, &qp.Unit, &qp.Currency, &qp.HardLimit,
-		&soft, &qp.MaxReservation, &qp.FailureMode, &qp.Source, &qp.SourceRef, &qp.Version, &qp.CreatedAt, &qp.UpdatedAt)
+		&soft, &qp.MaxReservation, &qp.FailureMode, &qp.EnforcementMode,
+		&qp.AllowBoundedOverdraftOnFailure, &overdraft,
+		&qp.Source, &qp.SourceRef, &qp.Version, &qp.CreatedAt, &qp.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, store.ErrNotFound
 	}
@@ -1410,6 +1485,10 @@ func (s *Store) GetQuotaPolicy(ctx context.Context, name string) (*domain.QuotaP
 	if soft.Valid {
 		v := uint64(soft.Int64)
 		qp.SoftLimit = &v
+	}
+	if overdraft.Valid {
+		v := uint64(overdraft.Int64)
+		qp.TotalOverdraftBudget = &v
 	}
 	return &qp, nil
 }
@@ -1423,10 +1502,15 @@ func (s *Store) UpsertQuotaPolicy(ctx context.Context, qp domain.QuotaPolicy, ac
 	if qp.Source == "" {
 		qp.Source = "UI_API"
 	}
+	if qp.EnforcementMode == "" {
+		qp.EnforcementMode = "ENFORCEMENT_ENFORCE"
+	}
 	err = tx.QueryRowContext(ctx, `
 		INSERT INTO quota_policies (
-			name, period, timezone, unit, currency, hard_limit, soft_limit, max_reservation, failure_mode, source, source_ref, version
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,1)
+			name, period, timezone, unit, currency, hard_limit, soft_limit, max_reservation,
+			failure_mode, enforcement_mode, allow_bounded_overdraft_on_failure, total_overdraft_budget,
+			source, source_ref, version
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,1)
 		ON CONFLICT (name) DO UPDATE SET
 			period = EXCLUDED.period,
 			timezone = EXCLUDED.timezone,
@@ -1436,12 +1520,17 @@ func (s *Store) UpsertQuotaPolicy(ctx context.Context, qp domain.QuotaPolicy, ac
 			soft_limit = EXCLUDED.soft_limit,
 			max_reservation = EXCLUDED.max_reservation,
 			failure_mode = EXCLUDED.failure_mode,
+			enforcement_mode = EXCLUDED.enforcement_mode,
+			allow_bounded_overdraft_on_failure = EXCLUDED.allow_bounded_overdraft_on_failure,
+			total_overdraft_budget = EXCLUDED.total_overdraft_budget,
 			source = EXCLUDED.source,
 			source_ref = EXCLUDED.source_ref,
 			version = quota_policies.version + 1,
 			updated_at = NOW()
 		RETURNING version, created_at, updated_at
-	`, qp.Name, qp.Period, qp.Timezone, qp.Unit, qp.Currency, qp.HardLimit, qp.SoftLimit, qp.MaxReservation, qp.FailureMode, qp.Source, qp.SourceRef).
+	`, qp.Name, qp.Period, qp.Timezone, qp.Unit, qp.Currency, qp.HardLimit, qp.SoftLimit, qp.MaxReservation,
+		qp.FailureMode, qp.EnforcementMode, qp.AllowBoundedOverdraftOnFailure, qp.TotalOverdraftBudget,
+		qp.Source, qp.SourceRef).
 		Scan(&qp.Version, &qp.CreatedAt, &qp.UpdatedAt)
 	if err != nil {
 		return nil, err
@@ -2132,19 +2221,24 @@ func (s *Store) RollbackToRevision(ctx context.Context, revision int64, actor st
 	teamIDs := make([]string, 0, len(snap.Teams))
 	for _, t := range snap.Teams {
 		teamIDs = append(teamIDs, t.TeamID)
+		prio := t.Priority
+		if prio == "" {
+			prio = "PRIORITY_P1_NORMAL"
+		}
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO teams (team_id, display_name, status, default_rate_limit_policy, default_quota_policy, source, source_ref, version)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+			INSERT INTO teams (team_id, display_name, status, priority, rate_limit_policies, quota_policies, source, source_ref, version)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
 			ON CONFLICT (team_id) DO UPDATE SET
 				display_name = EXCLUDED.display_name,
 				status = EXCLUDED.status,
-				default_rate_limit_policy = EXCLUDED.default_rate_limit_policy,
-				default_quota_policy = EXCLUDED.default_quota_policy,
+				priority = EXCLUDED.priority,
+				rate_limit_policies = EXCLUDED.rate_limit_policies,
+				quota_policies = EXCLUDED.quota_policies,
 				source = EXCLUDED.source,
 				source_ref = EXCLUDED.source_ref,
 				version = EXCLUDED.version,
 				updated_at = NOW()
-		`, t.TeamID, t.DisplayName, t.Status, t.DefaultRateLimitPolicy, t.DefaultQuotaPolicy, defaultSource(t.Source), t.SourceRef, max(int64(1), t.Version)); err != nil {
+		`, t.TeamID, t.DisplayName, t.Status, prio, nonNilStrings(t.RateLimitPolicies), nonNilStrings(t.QuotaPolicies), defaultSource(t.Source), t.SourceRef, max(int64(1), t.Version)); err != nil {
 			return 0, err
 		}
 	}
@@ -2157,25 +2251,37 @@ func (s *Store) RollbackToRevision(ctx context.Context, revision int64, actor st
 	}
 	for _, m := range snap.TeamMembers {
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO team_members (team_id, member_id, user_id, role, status, source, source_ref, version)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-		`, m.TeamID, m.MemberID, m.UserID, m.Role, m.Status, defaultSource(m.Source), m.SourceRef, max(int64(1), m.Version)); err != nil {
+			INSERT INTO team_members (team_id, member_id, user_id, role, status, rate_limit_policies, quota_policies, source, source_ref, version)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+		`, m.TeamID, m.MemberID, m.UserID, m.Role, m.Status, nonNilStrings(m.RateLimitPolicies), nonNilStrings(m.QuotaPolicies), defaultSource(m.Source), m.SourceRef, max(int64(1), m.Version)); err != nil {
 			return 0, err
 		}
 	}
 	for _, rl := range snap.RateLimitPolicies {
+		var mmJSON []byte
+		if rl.ModelMatch != nil {
+			mmJSON, _ = json.Marshal(rl.ModelMatch)
+		}
+		enf := rl.EnforcementMode
+		if enf == "" {
+			enf = "ENFORCEMENT_ENFORCE"
+		}
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO rate_limit_policies (name, scope, qpm, tpm, concurrency, failure_mode, operation_timeout_ms, estimation, backend, source, source_ref, version)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
-		`, rl.Name, rl.Scope, rl.QPM, rl.TPM, rl.Concurrency, rl.FailureMode, rl.OperationTimeoutMs, rl.Estimation, rl.Backend, defaultSource(rl.Source), rl.SourceRef, max(int64(1), rl.Version)); err != nil {
+			INSERT INTO rate_limit_policies (name, qpm, burst, tpm, concurrency, failure_mode, operation_timeout_ms, estimation, backend, model_match_json, enforcement_mode, source, source_ref, version)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+		`, rl.Name, rl.QPM, rl.Burst, rl.TPM, rl.Concurrency, rl.FailureMode, rl.OperationTimeoutMs, rl.Estimation, rl.Backend, nullableStr(string(mmJSON)), enf, defaultSource(rl.Source), rl.SourceRef, max(int64(1), rl.Version)); err != nil {
 			return 0, err
 		}
 	}
 	for _, qp := range snap.QuotaPolicies {
+		enf := qp.EnforcementMode
+		if enf == "" {
+			enf = "ENFORCEMENT_ENFORCE"
+		}
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO quota_policies (name, period, timezone, unit, currency, hard_limit, soft_limit, max_reservation, failure_mode, source, source_ref, version)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
-		`, qp.Name, qp.Period, qp.Timezone, qp.Unit, qp.Currency, qp.HardLimit, qp.SoftLimit, qp.MaxReservation, qp.FailureMode, defaultSource(qp.Source), qp.SourceRef, max(int64(1), qp.Version)); err != nil {
+			INSERT INTO quota_policies (name, period, timezone, unit, currency, hard_limit, soft_limit, max_reservation, failure_mode, enforcement_mode, allow_bounded_overdraft_on_failure, total_overdraft_budget, source, source_ref, version)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+		`, qp.Name, qp.Period, qp.Timezone, qp.Unit, qp.Currency, qp.HardLimit, qp.SoftLimit, qp.MaxReservation, qp.FailureMode, enf, qp.AllowBoundedOverdraftOnFailure, qp.TotalOverdraftBudget, defaultSource(qp.Source), qp.SourceRef, max(int64(1), qp.Version)); err != nil {
 			return 0, err
 		}
 	}
@@ -2194,9 +2300,9 @@ func (s *Store) RollbackToRevision(ctx context.Context, revision int64, actor st
 			continue
 		}
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO virtual_keys (key_id, display_name, team_id, member_id, status, verifier_algorithm, verifier_version, verifier_secret_name, verifier_digest, allowed_models, allowed_routes, rate_limit_policy, quota_policy, expires_at, version)
+			INSERT INTO virtual_keys (key_id, display_name, team_id, member_id, status, verifier_algorithm, verifier_version, verifier_secret_name, verifier_digest, allowed_models, allowed_routes, rate_limit_policies, priority_override, expires_at, version)
 			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
-		`, vk.KeyID, vk.DisplayName, vk.TeamID, vk.MemberID, vk.Status, vk.VerifierAlgorithm, vk.VerifierVersion, vk.VerifierSecretName, digest, nonNilStrings(vk.AllowedModels), nonNilStrings(vk.AllowedRoutes), nullableStr(vk.RateLimitPolicy), nullableStr(vk.QuotaPolicy), vk.ExpiresAt, max(int64(1), vk.Version)); err != nil {
+		`, vk.KeyID, vk.DisplayName, vk.TeamID, vk.MemberID, vk.Status, vk.VerifierAlgorithm, vk.VerifierVersion, vk.VerifierSecretName, digest, nonNilStrings(vk.AllowedModels), nonNilStrings(vk.AllowedRoutes), nonNilStrings(vk.RateLimitPolicies), vk.PriorityOverride, vk.ExpiresAt, max(int64(1), vk.Version)); err != nil {
 			return 0, err
 		}
 	}

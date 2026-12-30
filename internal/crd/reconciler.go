@@ -283,14 +283,16 @@ func (r *Reconciler) ReconcileRateLimitPolicy(ctx context.Context, cr AiRateLimi
 	}
 	rl := domain.RateLimitPolicy{
 		Name:               name,
-		Scope:              cr.Spec.Scope,
 		QPM:                cr.Spec.QPM,
+		Burst:              cr.Spec.Burst,
 		TPM:                cr.Spec.TPM,
 		Concurrency:        cr.Spec.Concurrency,
 		FailureMode:        cr.Spec.FailureMode,
 		OperationTimeoutMs: cr.Spec.OperationTimeoutMs,
 		Estimation:         cr.Spec.Estimation,
 		Backend:            cr.Spec.Backend,
+		ModelMatch:         cr.Spec.ModelMatch,
+		EnforcementMode:    cr.Spec.EnforcementMode,
 		Source:             "K8S_CRD",
 		SourceRef:          cr.Metadata.Namespace + "/" + cr.Metadata.Name,
 	}
@@ -314,17 +316,20 @@ func (r *Reconciler) ReconcileQuotaPolicy(ctx context.Context, cr AiQuotaPolicy)
 		return okStatus(cr.Metadata.Generation, 0, "Deleted"), nil
 	}
 	q := domain.QuotaPolicy{
-		Name:           name,
-		Period:         cr.Spec.Period,
-		Timezone:       cr.Spec.Timezone,
-		Unit:           cr.Spec.Unit,
-		Currency:       cr.Spec.Currency,
-		HardLimit:      cr.Spec.HardLimit,
-		SoftLimit:      cr.Spec.SoftLimit,
-		MaxReservation: cr.Spec.MaxReservation,
-		FailureMode:    cr.Spec.FailureMode,
-		Source:         "K8S_CRD",
-		SourceRef:      cr.Metadata.Namespace + "/" + cr.Metadata.Name,
+		Name:                           name,
+		Period:                         cr.Spec.Period,
+		Timezone:                       cr.Spec.Timezone,
+		Unit:                           cr.Spec.Unit,
+		Currency:                       cr.Spec.Currency,
+		HardLimit:                      cr.Spec.HardLimit,
+		SoftLimit:                      cr.Spec.SoftLimit,
+		MaxReservation:                 cr.Spec.MaxReservation,
+		FailureMode:                    cr.Spec.FailureMode,
+		EnforcementMode:                cr.Spec.EnforcementMode,
+		AllowBoundedOverdraftOnFailure: cr.Spec.AllowBoundedOverdraftOnFailure,
+		TotalOverdraftBudget:           cr.Spec.TotalOverdraftBudget,
+		Source:                         "K8S_CRD",
+		SourceRef:                      cr.Metadata.Namespace + "/" + cr.Metadata.Name,
 	}
 	if err := r.val.ValidateQuotaPolicy(q); err != nil {
 		return failStatus(cr.Metadata.Generation, "ValidationFailed", err.Error()), err

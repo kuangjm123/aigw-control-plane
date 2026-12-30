@@ -28,14 +28,33 @@ const (
 	PurposeClientCA           SecretPurpose = "CLIENT_CA"
 )
 
+// ModelMatch narrows a rate-limit policy to specific models or per-model buckets.
+type ModelMatch struct {
+	Models     []string `json:"models,omitempty" yaml:"models,omitempty"`
+	BucketName string   `json:"bucket_name,omitempty" yaml:"bucket_name,omitempty"`
+	PerModel   bool     `json:"per_model,omitempty" yaml:"per_model,omitempty"`
+}
+
+// PricingCatalogConfig configures the xDS PricingCatalog pushed to data planes.
+type PricingCatalogConfig struct {
+	Name                     string `json:"name" yaml:"name"`
+	PricingVersion           string `json:"pricing_version" yaml:"pricing_version"`
+	BaseCurrency             string `json:"base_currency" yaml:"base_currency"`
+	UnpricedModelPolicy      string `json:"unpriced_model_policy" yaml:"unpriced_model_policy"` // DEFAULT_RATE | TOKEN_ONLY | REJECT
+	DefaultInputMicrosPer1M  int64  `json:"default_input_micros_per_1m" yaml:"default_input_micros_per_1m"`
+	DefaultOutputMicrosPer1M int64  `json:"default_output_micros_per_1m" yaml:"default_output_micros_per_1m"`
+	CatalogJSON              []byte `json:"catalog_json,omitempty" yaml:"-"`
+}
+
 // Team represents an AI gateway tenant team.
 type Team struct {
 	TeamID                 string    `json:"team_id" yaml:"team_id"`
 	DisplayName            string    `json:"display_name" yaml:"display_name"`
 	Status                 string    `json:"status" yaml:"status"` // ACTIVE | DISABLED
-	DefaultRateLimitPolicy string    `json:"default_rate_limit_policy,omitempty" yaml:"default_rate_limit_policy,omitempty"`
-	DefaultQuotaPolicy     string    `json:"default_quota_policy,omitempty" yaml:"default_quota_policy,omitempty"`
-	Source                 string    `json:"source" yaml:"-"`
+	Priority          string    `json:"priority,omitempty" yaml:"priority,omitempty"` // PRIORITY_P0_CRITICAL | PRIORITY_P1_NORMAL | PRIORITY_P2_BATCH
+	RateLimitPolicies []string  `json:"rate_limit_policies,omitempty" yaml:"rate_limit_policies,omitempty"`
+	QuotaPolicies     []string  `json:"quota_policies,omitempty" yaml:"quota_policies,omitempty"`
+	Source            string    `json:"source" yaml:"-"`
 	SourceRef              string    `json:"source_ref,omitempty" yaml:"-"`
 	Version                int64     `json:"version" yaml:"-"`
 	CreatedAt              time.Time `json:"created_at" yaml:"-"`
@@ -44,16 +63,18 @@ type Team struct {
 
 // TeamMember binds a stable member_id to a team (maps to TeamMemberConfig).
 type TeamMember struct {
-	TeamID    string    `json:"team_id"`
-	MemberID  string    `json:"member_id"`
-	UserID    string    `json:"user_id,omitempty"`
-	Role      string    `json:"role"`   // ROLE_OWNER | ROLE_ADMIN | ROLE_MEMBER | ROLE_VIEWER
-	Status    string    `json:"status"` // STATUS_ACTIVE | STATUS_DISABLED
-	Source    string    `json:"source"`
-	SourceRef string    `json:"source_ref,omitempty"`
-	Version   int64     `json:"version"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
+	TeamID            string    `json:"team_id"`
+	MemberID          string    `json:"member_id"`
+	UserID            string    `json:"user_id,omitempty"`
+	Role              string    `json:"role"`   // ROLE_OWNER | ROLE_ADMIN | ROLE_MEMBER | ROLE_VIEWER
+	Status            string    `json:"status"` // STATUS_ACTIVE | STATUS_DISABLED
+	RateLimitPolicies []string  `json:"rate_limit_policies,omitempty"`
+	QuotaPolicies     []string  `json:"quota_policies,omitempty"`
+	Source            string    `json:"source"`
+	SourceRef         string    `json:"source_ref,omitempty"`
+	Version           int64     `json:"version"`
+	CreatedAt         time.Time `json:"created_at"`
+	UpdatedAt         time.Time `json:"updated_at"`
 }
 
 // VirtualKey represents a downstream client credential (maps to VirtualKeyConfig).
@@ -76,8 +97,8 @@ type VirtualKey struct {
 	HasTokenVault      bool       `json:"has_token_vault,omitempty"`
 	AllowedModels      []string   `json:"allowed_models"`
 	AllowedRoutes      []string   `json:"allowed_routes"`
-	RateLimitPolicy    string     `json:"rate_limit_policy,omitempty"`
-	QuotaPolicy        string     `json:"quota_policy,omitempty"`
+	RateLimitPolicies  []string   `json:"rate_limit_policies,omitempty"`
+	PriorityOverride   string     `json:"priority_override,omitempty"`
 	ExpiresAt          *time.Time `json:"expires_at,omitempty"`
 	Version            int64      `json:"version"`
 	CreatedAt          time.Time  `json:"created_at"`
@@ -214,38 +235,43 @@ type FallbackPolicy struct {
 
 // RateLimitPolicy maps to govoy.aigw.v1.RateLimitPolicy.
 type RateLimitPolicy struct {
-	Name               string    `json:"name" yaml:"name"`
-	Scope              string    `json:"scope" yaml:"scope"`
-	QPM                *uint64   `json:"qpm,omitempty" yaml:"qpm,omitempty"`
-	TPM                *uint64   `json:"tpm,omitempty" yaml:"tpm,omitempty"`
-	Concurrency        *uint32   `json:"concurrency,omitempty" yaml:"concurrency,omitempty"`
-	FailureMode        string    `json:"failure_mode" yaml:"failure_mode"`
-	OperationTimeoutMs *int64    `json:"operation_timeout_ms,omitempty" yaml:"operation_timeout_ms,omitempty"`
-	Estimation         string    `json:"estimation" yaml:"estimation"`
-	Backend            string    `json:"backend" yaml:"backend"`
-	Source             string    `json:"source" yaml:"-"`
-	SourceRef          string    `json:"source_ref,omitempty" yaml:"-"`
-	Version            int64     `json:"version" yaml:"-"`
-	CreatedAt          time.Time `json:"created_at" yaml:"-"`
-	UpdatedAt          time.Time `json:"updated_at" yaml:"-"`
+	Name               string      `json:"name" yaml:"name"`
+	QPM                *uint64     `json:"qpm,omitempty" yaml:"qpm,omitempty"`
+	Burst              *uint64     `json:"burst,omitempty" yaml:"burst,omitempty"`
+	TPM                *uint64     `json:"tpm,omitempty" yaml:"tpm,omitempty"`
+	Concurrency        *uint32     `json:"concurrency,omitempty" yaml:"concurrency,omitempty"`
+	FailureMode        string      `json:"failure_mode" yaml:"failure_mode"`
+	OperationTimeoutMs *int64      `json:"operation_timeout_ms,omitempty" yaml:"operation_timeout_ms,omitempty"`
+	Estimation         string      `json:"estimation" yaml:"estimation"`
+	Backend            string      `json:"backend" yaml:"backend"`
+	ModelMatch         *ModelMatch `json:"model_match,omitempty" yaml:"model_match,omitempty"`
+	EnforcementMode    string      `json:"enforcement_mode,omitempty" yaml:"enforcement_mode,omitempty"`
+	Source             string      `json:"source" yaml:"-"`
+	SourceRef          string      `json:"source_ref,omitempty" yaml:"-"`
+	Version            int64       `json:"version" yaml:"-"`
+	CreatedAt          time.Time   `json:"created_at" yaml:"-"`
+	UpdatedAt          time.Time   `json:"updated_at" yaml:"-"`
 }
 
 // QuotaPolicy maps to govoy.aigw.v1.QuotaPolicy.
 type QuotaPolicy struct {
-	Name           string    `json:"name" yaml:"name"`
-	Period         string    `json:"period" yaml:"period"`
-	Timezone       string    `json:"timezone" yaml:"timezone"`
-	Unit           string    `json:"unit" yaml:"unit"`
-	Currency       string    `json:"currency,omitempty" yaml:"currency,omitempty"`
-	HardLimit      uint64    `json:"hard_limit" yaml:"hard_limit"`
-	SoftLimit      *uint64   `json:"soft_limit,omitempty" yaml:"soft_limit,omitempty"`
-	MaxReservation uint64    `json:"max_reservation" yaml:"max_reservation"`
-	FailureMode    string    `json:"failure_mode" yaml:"failure_mode"`
-	Source         string    `json:"source" yaml:"-"`
-	SourceRef      string    `json:"source_ref,omitempty" yaml:"-"`
-	Version        int64     `json:"version" yaml:"-"`
-	CreatedAt      time.Time `json:"created_at" yaml:"-"`
-	UpdatedAt      time.Time `json:"updated_at" yaml:"-"`
+	Name                           string    `json:"name" yaml:"name"`
+	Period                         string    `json:"period" yaml:"period"`
+	Timezone                       string    `json:"timezone" yaml:"timezone"`
+	Unit                           string    `json:"unit" yaml:"unit"`
+	Currency                       string    `json:"currency,omitempty" yaml:"currency,omitempty"`
+	HardLimit                      uint64    `json:"hard_limit" yaml:"hard_limit"`
+	SoftLimit                      *uint64   `json:"soft_limit,omitempty" yaml:"soft_limit,omitempty"`
+	MaxReservation                 uint64    `json:"max_reservation" yaml:"max_reservation"`
+	FailureMode                    string    `json:"failure_mode" yaml:"failure_mode"`
+	EnforcementMode                string    `json:"enforcement_mode,omitempty" yaml:"enforcement_mode,omitempty"`
+	AllowBoundedOverdraftOnFailure bool      `json:"allow_bounded_overdraft_on_failure,omitempty" yaml:"allow_bounded_overdraft_on_failure,omitempty"`
+	TotalOverdraftBudget           *uint64   `json:"total_overdraft_budget,omitempty" yaml:"total_overdraft_budget,omitempty"`
+	Source                         string    `json:"source" yaml:"-"`
+	SourceRef                      string    `json:"source_ref,omitempty" yaml:"-"`
+	Version                        int64     `json:"version" yaml:"-"`
+	CreatedAt                      time.Time `json:"created_at" yaml:"-"`
+	UpdatedAt                      time.Time `json:"updated_at" yaml:"-"`
 }
 
 // ModelRoute routes a requested model to a provider pool.
@@ -256,13 +282,12 @@ type ModelRoute struct {
 
 // AIRouteExtension attaches AI gateway routing policy to an RDS route.
 type AIRouteExtension struct {
-	ProviderPool    string       `json:"provider_pool,omitempty" yaml:"provider_pool,omitempty"`
-	FallbackPolicy  string       `json:"fallback_policy,omitempty" yaml:"fallback_policy,omitempty"`
-	RateLimitPolicy string       `json:"rate_limit_policy,omitempty" yaml:"rate_limit_policy,omitempty"`
-	QuotaPolicy     string       `json:"quota_policy,omitempty" yaml:"quota_policy,omitempty"`
-	ModelRoutes     []ModelRoute `json:"model_routes,omitempty" yaml:"model_routes,omitempty"`
-	UpstreamModel   string       `json:"upstream_model,omitempty" yaml:"upstream_model,omitempty"`
-	AllowStreaming  bool         `json:"allow_streaming" yaml:"allow_streaming"`
+	ProviderPool      string       `json:"provider_pool,omitempty" yaml:"provider_pool,omitempty"`
+	FallbackPolicy    string       `json:"fallback_policy,omitempty" yaml:"fallback_policy,omitempty"`
+	RateLimitPolicies []string     `json:"rate_limit_policies,omitempty" yaml:"rate_limit_policies,omitempty"`
+	ModelRoutes       []ModelRoute `json:"model_routes,omitempty" yaml:"model_routes,omitempty"`
+	UpstreamModel     string       `json:"upstream_model,omitempty" yaml:"upstream_model,omitempty"`
+	AllowStreaming    bool         `json:"allow_streaming" yaml:"allow_streaming"`
 }
 
 // HeaderMatcher matches an HTTP request header.
@@ -452,4 +477,5 @@ type FullConfigBundle struct {
 	Listeners         []Listener
 	RouteGroups       []routegroup.Group
 	NodeGrants        []NodeGrant
+	PricingCatalog    *PricingCatalogConfig
 }

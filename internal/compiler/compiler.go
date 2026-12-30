@@ -17,6 +17,8 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 
 	aigwv1 "go-voy/api/aigw/v1"
+	"go-voy/pkg/aigw"
+	"go-voy/pkg/controlplane/pricing"
 	"go-voy/pkg/xds"
 
 	"aigw-control-plane/internal/crypto"
@@ -40,12 +42,21 @@ type GrantResourceSet struct {
 
 // Compiler builds GrantResourceSets from FullConfigBundle + MasterKeyRing.
 type Compiler struct {
-	keys *crypto.MasterKeyRing
+	keys    *crypto.MasterKeyRing
+	pricing *pricing.Engine
 }
 
 // New creates a Compiler.
 func New(keys *crypto.MasterKeyRing) *Compiler {
 	return &Compiler{keys: keys}
+}
+
+// SetPricingEngine attaches the control-plane pricing engine so PricingCatalog
+// xDS resources include live custom overrides and pricing_version.
+func (c *Compiler) SetPricingEngine(eng *pricing.Engine) {
+	if c != nil {
+		c.pricing = eng
+	}
 }
 
 // DiffGrantSets returns the exact set of resource keys that were added,
@@ -230,17 +241,25 @@ func (c *Compiler) CompileForGrant(grant *domain.NodeGrant, bundle *domain.FullC
 	// 4. RateLimitPolicies & QuotaPolicies.
 	for _, r := range bundle.RateLimitPolicies {
 		pbRL := &aigwv1.RateLimitPolicy{
-			Name:        r.Name,
-			Scope:       aigwv1.RateLimitPolicy_Scope(aigwv1.RateLimitPolicy_Scope_value[r.Scope]),
-			Qpm:         r.QPM,
-			Tpm:         r.TPM,
-			Concurrency: r.Concurrency,
-			FailureMode: aigwv1.FailureMode(aigwv1.FailureMode_value[r.FailureMode]),
-			Estimation:  aigwv1.TokenEstimationStrategy(aigwv1.TokenEstimationStrategy_value[r.Estimation]),
-			Backend:     aigwv1.RateLimitPolicy_Backend(aigwv1.RateLimitPolicy_Backend_value[r.Backend]),
+			Name:            r.Name,
+			Qpm:             r.QPM,
+			Burst:           r.Burst,
+			Tpm:             r.TPM,
+			Concurrency:     r.Concurrency,
+			FailureMode:     aigwv1.FailureMode(aigwv1.FailureMode_value[r.FailureMode]),
+			Estimation:      aigwv1.TokenEstimationStrategy(aigwv1.TokenEstimationStrategy_value[r.Estimation]),
+			Backend:         aigwv1.RateLimitPolicy_Backend(aigwv1.RateLimitPolicy_Backend_value[r.Backend]),
+			EnforcementMode: parseCompilerEnforcementMode(r.EnforcementMode),
 		}
 		if r.OperationTimeoutMs != nil {
 			pbRL.OperationTimeout = durationpb.New(time.Duration(*r.OperationTimeoutMs) * time.Millisecond)
+		}
+		if r.ModelMatch != nil && (len(r.ModelMatch.Models) > 0 || r.ModelMatch.PerModel) {
+			pbRL.ModelMatch = &aigwv1.ModelMatch{
+				Models:     append([]string(nil), r.ModelMatch.Models...),
+				BucketName: r.ModelMatch.BucketName,
+				PerModel:   r.ModelMatch.PerModel,
+			}
 		}
 		if err := add(&aigwv1.Resource{
 			Key:  xds.RateLimitKey(r.Name),
@@ -252,15 +271,18 @@ func (c *Compiler) CompileForGrant(grant *domain.NodeGrant, bundle *domain.FullC
 
 	for _, q := range bundle.QuotaPolicies {
 		pbQ := &aigwv1.QuotaPolicy{
-			Name:           q.Name,
-			Period:         aigwv1.QuotaPolicy_Period(aigwv1.QuotaPolicy_Period_value[q.Period]),
-			Timezone:       q.Timezone,
-			Unit:           aigwv1.QuotaPolicy_Unit(aigwv1.QuotaPolicy_Unit_value[q.Unit]),
-			Currency:       q.Currency,
-			HardLimit:      q.HardLimit,
-			SoftLimit:      q.SoftLimit,
-			MaxReservation: q.MaxReservation,
-			FailureMode:    aigwv1.FailureMode(aigwv1.FailureMode_value[q.FailureMode]),
+			Name:                           q.Name,
+			Period:                         aigwv1.QuotaPolicy_Period(aigwv1.QuotaPolicy_Period_value[q.Period]),
+			Timezone:                       q.Timezone,
+			Unit:                           aigwv1.QuotaPolicy_Unit(aigwv1.QuotaPolicy_Unit_value[q.Unit]),
+			Currency:                       q.Currency,
+			HardLimit:                      q.HardLimit,
+			SoftLimit:                      q.SoftLimit,
+			MaxReservation:                 q.MaxReservation,
+			FailureMode:                    aigwv1.FailureMode(aigwv1.FailureMode_value[q.FailureMode]),
+			EnforcementMode:                parseCompilerEnforcementMode(q.EnforcementMode),
+			AllowBoundedOverdraftOnFailure: q.AllowBoundedOverdraftOnFailure,
+			TotalOverdraftBudget:           q.TotalOverdraftBudget,
 		}
 		if err := add(&aigwv1.Resource{
 			Key:  xds.QuotaKey(q.Name),
@@ -270,18 +292,59 @@ func (c *Compiler) CompileForGrant(grant *domain.NodeGrant, bundle *domain.FullC
 		}
 	}
 
-	// 5. TeamMembers & VirtualKeys (filtered by NodeGrant.AllowedTeams).
+	// 4b. PricingCatalog xDS root resource ("pricing/default") when configured or when AI quotas/teams exist.
+	if bundle.PricingCatalog != nil || c.pricing != nil || len(bundle.Teams) > 0 || len(bundle.QuotaPolicies) > 0 {
+		pbPricing := c.buildPricingCatalog(bundle)
+		if err := add(&aigwv1.Resource{
+			Key:  xds.PricingCatalogKey("default"),
+			Kind: &aigwv1.Resource_PricingCatalog{PricingCatalog: pbPricing},
+		}); err != nil {
+			return nil, fmt.Errorf("compile pricing_catalog: %w", err)
+		}
+	}
+
+	// 5. Teams, TeamMembers & VirtualKeys (filtered by NodeGrant.AllowedTeams).
+	for _, t := range bundle.Teams {
+		if grant != nil && len(grant.AllowedTeams) > 0 && !slices.Contains(grant.AllowedTeams, t.TeamID) {
+			continue
+		}
+		key := xds.TeamKey(t.TeamID)
+		rlList := append([]string(nil), t.RateLimitPolicies...)
+		qList := append([]string(nil), t.QuotaPolicies...)
+		status := aigwv1.Status_STATUS_ACTIVE
+		if strings.EqualFold(t.Status, "DISABLED") || strings.EqualFold(t.Status, "STATUS_DISABLED") {
+			status = aigwv1.Status_STATUS_DISABLED
+		}
+		pbTeam := &aigwv1.TeamConfig{
+			Name:              key,
+			TeamId:            t.TeamID,
+			Status:            status,
+			Priority:          parseCompilerPriority(t.Priority),
+			RateLimitPolicies: rlList,
+			QuotaPolicies:     qList,
+		}
+		if err := add(&aigwv1.Resource{
+			Key:  key,
+			Kind: &aigwv1.Resource_TeamConfig{TeamConfig: pbTeam},
+		}); err != nil {
+			return nil, fmt.Errorf("compile team %q: %w", key, err)
+		}
+	}
+
 	for _, m := range bundle.TeamMembers {
 		if grant != nil && len(grant.AllowedTeams) > 0 && !slices.Contains(grant.AllowedTeams, m.TeamID) {
 			continue
 		}
 		key := xds.TeamMemberKey(m.TeamID, m.MemberID)
 		pbTM := &aigwv1.TeamMemberConfig{
-			Name:     key,
-			TeamId:   m.TeamID,
-			MemberId: m.MemberID,
-			Role:     aigwv1.Role(aigwv1.Role_value[m.Role]),
-			Status:   aigwv1.Status(aigwv1.Status_value[m.Status]),
+			Name:              key,
+			TeamId:            m.TeamID,
+			MemberId:          m.MemberID,
+			UserId:            m.UserID,
+			Role:              aigwv1.Role(aigwv1.Role_value[m.Role]),
+			Status:            aigwv1.Status(aigwv1.Status_value[m.Status]),
+			RateLimitPolicies: append([]string(nil), m.RateLimitPolicies...),
+			QuotaPolicies:     append([]string(nil), m.QuotaPolicies...),
 		}
 		if err := add(&aigwv1.Resource{
 			Key:  key,
@@ -315,10 +378,10 @@ func (c *Compiler) CompileForGrant(grant *domain.NodeGrant, bundle *domain.FullC
 				SecretName: vk.VerifierSecretName,
 				Digest:     append([]byte(nil), vk.VerifierDigest...),
 			},
-			AllowedModels:   append([]string(nil), vk.AllowedModels...),
-			AllowedRoutes:   append([]string(nil), vk.AllowedRoutes...),
-			RateLimitPolicy: vk.RateLimitPolicy,
-			QuotaPolicy:     vk.QuotaPolicy,
+			AllowedModels:     append([]string(nil), vk.AllowedModels...),
+			AllowedRoutes:     append([]string(nil), vk.AllowedRoutes...),
+			RateLimitPolicies: append([]string(nil), vk.RateLimitPolicies...),
+			PriorityOverride:  parseCompilerPriority(vk.PriorityOverride),
 		}
 		if err := add(&aigwv1.Resource{
 			Key:  key,
@@ -586,13 +649,12 @@ func buildRouteResource(rcName, vhName string, domains []string, order uint32, r
 			})
 		}
 		out.Ai = &aigwv1.AiRouteConfig{
-			ProviderPool:    r.AI.ProviderPool,
-			FallbackPolicy:  r.AI.FallbackPolicy,
-			RateLimitPolicy: r.AI.RateLimitPolicy,
-			QuotaPolicy:     r.AI.QuotaPolicy,
-			ModelRoutes:     modelRoutes,
-			UpstreamModel:   r.AI.UpstreamModel,
-			AllowStreaming:  r.AI.AllowStreaming,
+			ProviderPool:      r.AI.ProviderPool,
+			FallbackPolicy:    r.AI.FallbackPolicy,
+			RateLimitPolicies: append([]string(nil), r.AI.RateLimitPolicies...),
+			ModelRoutes:       modelRoutes,
+			UpstreamModel:     r.AI.UpstreamModel,
+			AllowStreaming:    r.AI.AllowStreaming,
 		}
 	}
 	return out
@@ -662,5 +724,75 @@ func buildSecretResource(name string, kind domain.SecretKind, plain []byte) (*ai
 		}, nil
 	default:
 		return nil, fmt.Errorf("unsupported secret kind %q", kind)
+	}
+}
+
+func (c *Compiler) buildPricingCatalog(bundle *domain.FullConfigBundle) *aigwv1.PricingCatalog {
+	if bundle != nil && bundle.PricingCatalog != nil {
+		pc := bundle.PricingCatalog
+		ver := pc.PricingVersion
+		if ver == "" {
+			ver = fmt.Sprintf("rev-%d", bundle.Revision)
+		}
+		curr := pc.BaseCurrency
+		if curr == "" {
+			curr = aigw.DefaultBaseCurrency
+		}
+		pol := pc.UnpricedModelPolicy
+		if pol == "" {
+			pol = string(aigw.UnpricedDefaultRate)
+		}
+		return &aigwv1.PricingCatalog{
+			Name:                     xds.PricingCatalogKey("default"),
+			PricingVersion:           ver,
+			BaseCurrency:             curr,
+			UnpricedModelPolicy:      pol,
+			DefaultInputMicrosPer_1M: pc.DefaultInputMicrosPer1M,
+			DefaultOutputMicrosPer_1M: pc.DefaultOutputMicrosPer1M,
+			CatalogJson:              append([]byte(nil), pc.CatalogJSON...),
+		}
+	}
+	var payloadBytes []byte
+	if c != nil && c.pricing != nil {
+		payloadBytes, _ = json.Marshal(aigw.PricingCatalogPayload{
+			Overrides: c.pricing.GetOverrides(),
+		})
+	}
+	var rev int64
+	if bundle != nil {
+		rev = bundle.Revision
+	}
+	return &aigwv1.PricingCatalog{
+		Name:                      xds.PricingCatalogKey("default"),
+		PricingVersion:            fmt.Sprintf("rev-%d", rev),
+		BaseCurrency:              aigw.DefaultBaseCurrency,
+		UnpricedModelPolicy:       string(aigw.UnpricedDefaultRate),
+		DefaultInputMicrosPer_1M:  aigw.FallbackDefaultInputMicrosPer1M,
+		DefaultOutputMicrosPer_1M: aigw.FallbackDefaultOutputMicrosPer1M,
+		CatalogJson:               payloadBytes,
+	}
+}
+
+func parseCompilerEnforcementMode(s string) aigwv1.EnforcementMode {
+	if v, ok := aigwv1.EnforcementMode_value[s]; ok {
+		return aigwv1.EnforcementMode(v)
+	}
+	if strings.EqualFold(s, "SHADOW") {
+		return aigwv1.EnforcementMode_ENFORCEMENT_SHADOW
+	}
+	return aigwv1.EnforcementMode_ENFORCEMENT_ENFORCE
+}
+
+func parseCompilerPriority(s string) aigwv1.TrafficPriority {
+	if v, ok := aigwv1.TrafficPriority_value[s]; ok {
+		return aigwv1.TrafficPriority(v)
+	}
+	switch strings.ToUpper(strings.TrimSpace(s)) {
+	case "P0", "P0_CRITICAL":
+		return aigwv1.TrafficPriority_PRIORITY_P0_CRITICAL
+	case "P2", "P2_BATCH":
+		return aigwv1.TrafficPriority_PRIORITY_P2_BATCH
+	default:
+		return aigwv1.TrafficPriority_PRIORITY_P1_NORMAL
 	}
 }

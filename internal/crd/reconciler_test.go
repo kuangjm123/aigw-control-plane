@@ -304,7 +304,6 @@ func TestInformerControllerWatchesAllCRDsAndDeletes(t *testing.T) {
 		"maxAttempts": int64(2),
 	})
 	createCR(gvrRateLimit, "AiRateLimitPolicy", "rl-main", map[string]any{
-		"scope":       "SCOPE_KEY",
 		"qpm":         int64(100),
 		"failureMode": "FAIL_OPEN",
 		"estimation":  "ESTIMATION_CHARS_DIV_4",
@@ -326,11 +325,10 @@ func TestInformerControllerWatchesAllCRDsAndDeletes(t *testing.T) {
 				"name":  "chat",
 				"match": map[string]any{"prefix": "/v1/chat/completions"},
 				"ai": map[string]any{
-					"provider_pool":     "pool/pool-main",
-					"fallback_policy":   "fallback/fb-main",
-					"rate_limit_policy": "ratelimit/rl-main",
-					"quota_policy":      "quota/quota-main",
-					"allow_streaming":   true,
+					"provider_pool":       "pool/pool-main",
+					"fallback_policy":     "fallback/fb-main",
+					"rate_limit_policies": []any{"ratelimit/rl-main"},
+					"allow_streaming":     true,
 				},
 			}},
 		}},

@@ -37,6 +37,7 @@ import (
 	"aigw-control-plane/internal/domain"
 	"aigw-control-plane/internal/gitops"
 	"aigw-control-plane/internal/ingest"
+	"aigw-control-plane/internal/redisro"
 	"aigw-control-plane/internal/store"
 	"aigw-control-plane/internal/store/memory"
 	"aigw-control-plane/internal/store/postgres"
@@ -109,6 +110,7 @@ type controlPlaneApp struct {
 	db            *sql.DB
 	ledgerStore   ledger.LedgerStore
 	val           *validator.Validator
+	comp          *compiler.Compiler
 	xdsSrv        *xds.Server
 	ingestSrv     *ingest.Server
 	statsReg      *stats.Registry
@@ -201,14 +203,14 @@ func (a *controlPlaneApp) initCore(ctx context.Context) error {
 		a.addResourceCleanup(func() { _ = cleanupStore() })
 	}
 
-	comp := compiler.New(a.keyRing)
+	a.comp = compiler.New(a.keyRing)
 	a.val = validator.New(a.cfgStore, validator.Policy{
 		BaseURL:             a.cfg.BaseURLPolicy(),
 		MaxFallbackAttempts: a.cfg.Security.MaxFallbackAttempts,
 	})
 
 	requireMTLS := (a.cfg.GRPCTLS != nil && a.cfg.GRPCTLS.RequireClientCertificate) || a.cfg.CA.Enabled
-	a.xdsSrv = xds.NewServer(a.cfg.InstanceID, requireMTLS, a.cfgStore, comp)
+	a.xdsSrv = xds.NewServer(a.cfg.InstanceID, requireMTLS, a.cfgStore, a.comp)
 
 	a.ledgerStore, err = openLedgerStore(ctx, a.cfg, a.db)
 	if err != nil {
@@ -318,6 +320,9 @@ func (a *controlPlaneApp) startPricing(ctx context.Context) {
 		StaleTTL:   a.cfg.PricingSyncDuration(),
 	})
 	a.pricingEngine = pricing.NewEngine(pricingCatalog)
+	if a.comp != nil {
+		a.comp.SetPricingEngine(a.pricingEngine)
+	}
 	if aware, ok := a.ledgerStore.(ledger.PricingEngineAware); ok {
 		aware.SetPricingEngine(a.pricingEngine)
 	}
@@ -462,6 +467,31 @@ func (a *controlPlaneApp) startAPI(ctx context.Context) error {
 	if a.kafkaRunner != nil {
 		kafkaHealthy = a.kafkaRunner.Healthy
 	}
+	var redisReader redisro.Reader
+	if strings.TrimSpace(a.cfg.Storage.Redis.Address) != "" {
+		opTimeout, _ := time.ParseDuration(a.cfg.Storage.Redis.OperationTimeout)
+		var rUser, rPass string
+		if a.cfg.Storage.Redis.UsernameEnv != "" {
+			rUser = os.Getenv(a.cfg.Storage.Redis.UsernameEnv)
+		}
+		if a.cfg.Storage.Redis.PasswordEnv != "" {
+			rPass = os.Getenv(a.cfg.Storage.Redis.PasswordEnv)
+		}
+		cli, err := redisro.NewClient(redisro.Config{
+			Address:          a.cfg.Storage.Redis.Address,
+			DB:               a.cfg.Storage.Redis.DB,
+			Username:         rUser,
+			Password:         rPass,
+			TLSCAFile:        a.cfg.Storage.Redis.TLSCAFile,
+			OperationTimeout: opTimeout,
+		})
+		if err != nil {
+			log.Printf("warning: read-only redis init failed (degrading effective-limits to static mode): %v", err)
+		} else if cli != nil {
+			redisReader = cli
+			a.addResourceCleanup(func() { _ = cli.Close() })
+		}
+	}
 	apiSrv := adminapi.NewServer(adminapi.Options{
 		Store:              a.cfgStore,
 		Ledger:             a.ledgerStore,
@@ -477,6 +507,7 @@ func (a *controlPlaneApp) startAPI(ctx context.Context) error {
 		UIHandler:          web.Handler(),
 		ChatHandler:        chatHandler,
 		DB:                 a.db,
+		RedisRO:            redisReader,
 		KafkaHealthCheck:   kafkaHealthy,
 		AdminToken:         adminToken,
 		AllowInsecureDev:   a.cfg.Auth.AllowInsecureDev,
