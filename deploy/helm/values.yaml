@@ -70,9 +70,65 @@ gateway:
     existingClaim: ""
   security:
     allowedProviderDomains:
+      # --- 国际主流厂商 ---
       - api.openai.com
       - "*.openai.azure.com"
+      - "*.cognitiveservices.azure.com"
+      - "*.services.ai.azure.com"
       - api.anthropic.com
+      - generativelanguage.googleapis.com
+      - "*.aiplatform.googleapis.com"
+      - api.x.ai
+      - api.mistral.ai
+      - api.cohere.com
+      - api.cohere.ai
+      - api.perplexity.ai
+      - api.deepseek.com
+      - "bedrock-runtime.*.amazonaws.com"
+      # --- 国际推理平台 & 聚合网关 ---
+      - openrouter.ai
+      - api.groq.com
+      - api.together.xyz
+      - api.together.ai
+      - api.fireworks.ai
+      - api.cerebras.ai
+      - api.sambanova.ai
+      - api.novita.ai
+      - api.deepinfra.com
+      - api.hyperbolic.xyz
+      - api.replicate.com
+      - router.huggingface.co
+      - api-inference.huggingface.co
+      - integrate.api.nvidia.com
+      - api.cloudflare.com
+      - gateway.ai.cloudflare.com
+      # --- 国内主流厂商 ---
+      - dashscope.aliyuncs.com
+      - dashscope-intl.aliyuncs.com
+      - "*.volces.com"
+      - ark.cn-beijing.volces.com
+      - open.bigmodel.cn
+      - api.moonshot.cn
+      - api.moonshot.ai
+      - api.minimax.chat
+      - api.minimaxi.com
+      - api.minimax.io
+      - api.hunyuan.cloud.tencent.com
+      - qianfan.baidubce.com
+      - aip.baidubce.com
+      - spark-api-open.xf-yun.com
+      - api.stepfun.com
+      - api.lingyiwanwu.com
+      - api.siliconflow.cn
+      - api.siliconflow.com
+      - api.baichuan-ai.com
+      - api.sensenova.cn
+      - api.360.cn
+      - api.modelscope.cn
+      - api-inference.modelscope.cn
+      - api.ppinfra.com
+      - api.gitee.com
+      - ai.gitee.com
     blockPrivateIPs: true
     requireAuth: true
     maxFallbackAttempts: 5
