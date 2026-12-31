@@ -568,13 +568,14 @@ func (s *Server) handleDeleteMember(w http.ResponseWriter, r *http.Request) {
 // --- VirtualKeys ---
 
 type createVKRequest struct {
-	DisplayName        string   `json:"display_name"`
-	MemberID           string   `json:"member_id"`
-	VerifierSecretName string   `json:"verifier_secret_name"`
-	AllowedModels      []string `json:"allowed_models"`
-	AllowedRoutes      []string `json:"allowed_routes"`
-	RateLimitPolicies  []string `json:"rate_limit_policies"`
-	PriorityOverride   string   `json:"priority_override"`
+	DisplayName          string   `json:"display_name"`
+	MemberID             string   `json:"member_id"`
+	VerifierSecretName   string   `json:"verifier_secret_name"`
+	AllowedModels        []string `json:"allowed_models"`
+	AllowedRoutes        []string `json:"allowed_routes"`
+	RateLimitPolicies    []string `json:"rate_limit_policies"`
+	PriorityOverride     string   `json:"priority_override"`
+	LifetimeBudgetMicros *uint64  `json:"lifetime_budget_micros"`
 }
 
 func (s *Server) isSelfMember(ctx context.Context, p *auth.Principal, teamID, memberID string) bool {
@@ -611,9 +612,11 @@ func (s *Server) handleListVirtualKeys(w http.ResponseWriter, r *http.Request) {
 				mine = append(mine, vk)
 			}
 		}
+		s.enrichVirtualKeysBudget(r.Context(), mine)
 		writeJSON(w, http.StatusOK, mine)
 		return
 	}
+	s.enrichVirtualKeysBudget(r.Context(), items)
 	writeJSON(w, http.StatusOK, items)
 }
 
@@ -631,6 +634,15 @@ func (s *Server) handleCreateVirtualKey(w http.ResponseWriter, r *http.Request) 
 	if !p.IsPlatformAdmin && p.TeamRoles[teamID] == "ROLE_MEMBER" && !s.isSelfMember(r.Context(), p, teamID, req.MemberID) {
 		writeErr(w, http.StatusForbidden, "forbidden", "ROLE_MEMBER can only create virtual keys for themselves")
 		return
+	}
+	if req.LifetimeBudgetMicros != nil && !p.IsPlatformAdmin && p.TeamRoles[teamID] == "ROLE_MEMBER" {
+		writeErr(w, http.StatusForbidden, "forbidden", "only platform admin or team owner/admin can set lifetime_budget_micros")
+		return
+	}
+	var lifetimeBudget *uint64
+	if req.LifetimeBudgetMicros != nil && *req.LifetimeBudgetMicros > 0 {
+		v := *req.LifetimeBudgetMicros
+		lifetimeBudget = &v
 	}
 	if strings.TrimSpace(req.VerifierSecretName) == "" {
 		defName, err := s.ensureDefaultVKHMACSecret(r.Context(), actorName(r))
@@ -666,11 +678,12 @@ func (s *Server) handleCreateVirtualKey(w http.ResponseWriter, r *http.Request) 
 		VerifierVersion:    1,
 		VerifierSecretName: req.VerifierSecretName,
 		VerifierDigest:     crypto.ComputeVirtualKeyDigest(hmacKey, rawToken),
-		AllowedModels:      req.AllowedModels,
-		AllowedRoutes:      req.AllowedRoutes,
-		RateLimitPolicies:  req.RateLimitPolicies,
-		PriorityOverride:   req.PriorityOverride,
-		Token:              rawToken,
+		AllowedModels:        req.AllowedModels,
+		AllowedRoutes:        req.AllowedRoutes,
+		RateLimitPolicies:    req.RateLimitPolicies,
+		PriorityOverride:     req.PriorityOverride,
+		LifetimeBudgetMicros: lifetimeBudget,
+		Token:                rawToken,
 	}
 	if err := s.sealVirtualKeyToken(&vk, rawToken); err != nil {
 		writeErr(w, http.StatusInternalServerError, "token_seal_failed", err.Error())
@@ -690,12 +703,13 @@ func (s *Server) handleCreateVirtualKey(w http.ResponseWriter, r *http.Request) 
 }
 
 type patchVKRequest struct {
-	DisplayName       *string  `json:"display_name"`
-	Status            *string  `json:"status"`
-	AllowedModels     []string `json:"allowed_models"`
-	AllowedRoutes     []string `json:"allowed_routes"`
-	RateLimitPolicies []string `json:"rate_limit_policies"`
-	PriorityOverride  *string  `json:"priority_override"`
+	DisplayName          *string  `json:"display_name"`
+	Status               *string  `json:"status"`
+	AllowedModels        []string `json:"allowed_models"`
+	AllowedRoutes        []string `json:"allowed_routes"`
+	RateLimitPolicies    []string `json:"rate_limit_policies"`
+	PriorityOverride     *string  `json:"priority_override"`
+	LifetimeBudgetMicros *uint64  `json:"lifetime_budget_micros"`
 }
 
 func (s *Server) handlePatchVirtualKey(w http.ResponseWriter, r *http.Request) {
@@ -739,6 +753,18 @@ func (s *Server) handlePatchVirtualKey(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.PriorityOverride != nil {
 		vk.PriorityOverride = *req.PriorityOverride
+	}
+	if req.LifetimeBudgetMicros != nil {
+		if !p.IsPlatformAdmin && p.TeamRoles[teamID] == "ROLE_MEMBER" {
+			writeErr(w, http.StatusForbidden, "forbidden", "only platform admin or team owner/admin can modify lifetime_budget_micros")
+			return
+		}
+		if *req.LifetimeBudgetMicros == 0 {
+			vk.LifetimeBudgetMicros = nil
+		} else {
+			v := *req.LifetimeBudgetMicros
+			vk.LifetimeBudgetMicros = &v
+		}
 	}
 	if err := s.opts.Validator.ValidateVirtualKey(r.Context(), *vk); err != nil {
 		writeErr(w, http.StatusUnprocessableEntity, "validation_error", err.Error())

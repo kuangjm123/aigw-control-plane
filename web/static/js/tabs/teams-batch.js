@@ -1,7 +1,7 @@
 // Sub-module for Teams tab: one-click Batch VirtualKey issuance for all active team members.
 
 import { api } from '../core/api.js';
-import { esc } from '../core/format.js';
+import { esc, parseBudgetUSDToMicros } from '../core/format.js';
 import { state } from '../core/store.js';
 import { showToast } from '../ui/toast.js';
 
@@ -64,15 +64,20 @@ export function createBatchIssueController(rootEl, { fetchMembers, onIssued }) {
       .map((cb) => cb.getAttribute('data-pool'))
       .filter(Boolean);
     const models = rootEl.querySelector('#batchModels').value.split(',').map((x) => x.trim()).filter(Boolean);
+    const budgetInput = rootEl.querySelector('#batchBudgetUSD');
+    const parsedBudget = parseBudgetUSDToMicros(budgetInput ? budgetInput.value : '');
+    if (!parsedBudget.ok) return showToast(parsedBudget.error, 'err');
 
     btn.disabled = true;
     try {
-      const res = await api('POST', `/api/v1/teams/${encodeURIComponent(team)}/virtual-keys/batch-issue`, {
+      const payload = {
         provider_pools: pools,
         display_name_prefix: rootEl.querySelector('#batchPrefix').value.trim(),
         allowed_models: models.length ? models : undefined,
         skip_existing: rootEl.querySelector('#batchSkipExisting').checked,
-      });
+      };
+      if (parsedBudget.micros) payload.lifetime_budget_micros = parsedBudget.micros;
+      const res = await api('POST', `/api/v1/teams/${encodeURIComponent(team)}/virtual-keys/batch-issue`, payload);
       rootEl.querySelector('#batchResultBox').classList.remove('hidden');
       rootEl.querySelector('#batchResultSummary').textContent = `批量下发完成：团队 ${team} 共 ${res.total_members} 名启用成员，新签发 ${(res.issued || []).length} 个，跳过 ${(res.skipped || []).length} 个`;
       const rows = [];

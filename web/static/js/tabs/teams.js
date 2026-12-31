@@ -1,10 +1,10 @@
 // Teams, Members & Single VirtualKey Management Tab.
 
 import { api } from '../core/api.js';
-import { buildClientSnippet, esc } from '../core/format.js';
+import { buildClientSnippet, esc, formatBudgetStatus, parseBudgetUSDToMicros } from '../core/format.js';
 import { dedupeRequest, roleFlags, state } from '../core/store.js';
 import { icon } from '../ui/icons.js';
-import { confirmModal } from '../ui/modal.js';
+import { confirmModal, promptBudgetModal } from '../ui/modal.js';
 import { copyText, showToast } from '../ui/toast.js';
 import { createBatchIssueController } from './teams-batch.js';
 import { launchWebChatWithVK } from './webchat.js';
@@ -53,6 +53,7 @@ export function createTeamsTab({ onNavigate, onRefreshBootstrap, onRefreshMyKeys
           <div class="form-item"><label>当前启用成员数</label><div class="callout info mb-sm"><strong id="batchActiveCount" class="num">0</strong><span>名成员将收到个人专属密钥</span></div></div>
           <div class="form-item"><label for="batchPrefix">密钥备注前缀（可选）</label><input id="batchPrefix" type="text" placeholder="默认使用所选提供方名称" /></div>
           <div class="form-item"><label for="batchModels">允许调用的模型（自动同步）</label><input id="batchModels" type="text" value="*" placeholder="模型列表或 *" /></div>
+          <div class="form-item"><label for="batchBudgetUSD">每人密钥终身金额上限 (USD，可选)</label><input id="batchBudgetUSD" type="number" step="0.01" min="0" placeholder="留空表示不限（花完即停，不重置）" /></div>
         </div>
         <div class="field-help mb-sm">勾选要基于哪些托管真密钥的模型提供方下发：</div>
         <div id="batchProviderChecks" class="provider-checks"></div>
@@ -77,6 +78,7 @@ export function createTeamsTab({ onNavigate, onRefreshBootstrap, onRefreshMyKeys
             <div class="form-item"><label for="vkMember">归属成员 (Member ID)</label><select id="vkMember"></select></div>
             <div class="form-item"><label for="vkDisplayName">备注名称（可选）</label><input id="vkDisplayName" type="text" placeholder="例如 CherryStudio 桌面端" /></div>
             <div class="form-item"><label for="vkModels">允许调用的模型 ID（逗号分隔或 *）</label><input id="vkModels" type="text" value="*" placeholder="例如 deepseek-chat, gpt-4o 或 *" /></div>
+            <div class="form-item" id="vkBudgetField"><label for="vkBudgetUSD">终身金额上限 (USD，可选)</label><input id="vkBudgetUSD" type="number" step="0.01" min="0" placeholder="留空表示不限（花完即停，不重置）" /></div>
           </div>
           <div class="field-help">勾选可访问的模型提供方（自动同步允许模型）：</div>
           <div id="vkProviderChecks" class="provider-checks"></div>
@@ -97,7 +99,7 @@ export function createTeamsTab({ onNavigate, onRefreshBootstrap, onRefreshMyKeys
           <div class="mb-sm mt-sm"><pre id="vkOnceCurl"></pre></div>
         </div>
 
-        <div class="table-wrap"><table><thead><tr><th>Key ID</th><th>名称</th><th>团队 / 成员</th><th>状态</th><th>允许模型</th><th>操作</th></tr></thead><tbody id="tblVKs"></tbody></table></div>
+        <div class="table-wrap"><table><thead><tr><th>Key ID</th><th>名称</th><th>团队 / 成员</th><th>状态</th><th>终身金额额度</th><th>允许模型</th><th>操作</th></tr></thead><tbody id="tblVKs"></tbody></table></div>
       </div>
     `;
 
@@ -199,15 +201,30 @@ export function createTeamsTab({ onNavigate, onRefreshBootstrap, onRefreshMyKeys
     const list = cachedTeamVKs.filter((v) => !vkSearch || `${v.key_id} ${v.display_name} ${v.member_id}`.toLowerCase().includes(vkSearch));
     rootEl.querySelector('#tblVKs').innerHTML =
       list
-        .map((v) => `<tr>
+        .map((v) => {
+          const b = formatBudgetStatus(v.used_budget_micros, v.lifetime_budget_micros);
+          let budgetCell = '<span class="badge neutral">不限</span>';
+          if (b.hasLimit) {
+            const statusBadge = b.exhausted
+              ? '<span class="badge err">已耗尽</span>'
+              : b.nearLimit
+              ? `<span class="badge warn">剩 ${esc(b.remainingText)}</span>`
+              : b.remainingText
+              ? `<span class="badge ok">剩 ${esc(b.remainingText)}</span>`
+              : '<span class="badge info">终身限额</span>';
+            budgetCell = `<div class="num">${b.usedText ? `<strong>${esc(b.usedText)}</strong> / ` : '上限 '}<strong>${esc(b.limitText)}</strong> ${statusBadge}</div>`;
+          }
+          return `<tr>
           <td><code>${esc(v.key_id)}</code></td>
           <td>${esc(v.display_name || '-')}</td>
           <td>${esc(v.team_id)} / <strong>${esc(v.member_id)}</strong></td>
           <td><span class="badge ${v.status === 'STATUS_ACTIVE' ? 'ok' : 'warn'}">${esc(v.status)}</span></td>
+          <td>${budgetCell}</td>
           <td><div class="code-list">${(v.allowed_models || []).map((m) => `<code>${esc(m)}</code>`).join('')}</div></td>
-          <td>${f.canWriteVK ? `<div class="cell-actions"><button type="button" class="btn btn-secondary btn-xs" data-team-action="toggleVK" data-team="${esc(v.team_id)}" data-id="${esc(v.key_id)}" data-status="${esc(v.status)}">${v.status === 'STATUS_ACTIVE' ? '禁用' : '启用'}</button><button type="button" class="btn btn-danger btn-xs" data-team-action="deleteVK" data-team="${esc(v.team_id)}" data-id="${esc(v.key_id)}">${icon('trash', 'icon-sm')}</button></div>` : '-'}</td>
-        </tr>`)
-        .join('') || '<tr><td colspan="6"><div class="empty-state"><div class="empty-state-title">暂无 VirtualKey</div></div></td></tr>';
+          <td>${f.canWriteVK ? `<div class="cell-actions">${f.canManageMembers ? `<button type="button" class="btn btn-secondary btn-xs" data-team-action="editBudget" data-team="${esc(v.team_id)}" data-id="${esc(v.key_id)}">调额</button>` : ''}<button type="button" class="btn btn-secondary btn-xs" data-team-action="toggleVK" data-team="${esc(v.team_id)}" data-id="${esc(v.key_id)}" data-status="${esc(v.status)}">${v.status === 'STATUS_ACTIVE' ? '禁用' : '启用'}</button><button type="button" class="btn btn-danger btn-xs" data-team-action="deleteVK" data-team="${esc(v.team_id)}" data-id="${esc(v.key_id)}">${icon('trash', 'icon-sm')}</button></div>` : '-'}</td>
+        </tr>`;
+        })
+        .join('') || '<tr><td colspan="7"><div class="empty-state"><div class="empty-state-title">暂无 VirtualKey</div></div></td></tr>';
   }
 
   async function handleClick(e) {
@@ -240,12 +257,19 @@ export function createTeamsTab({ onNavigate, onRefreshBootstrap, onRefreshMyKeys
       } else if (act === 'createVK') {
         const team = rootEl.querySelector('#vkTeam').value;
         const models = rootEl.querySelector('#vkModels').value.split(',').map((x) => x.trim()).filter(Boolean);
-        const res = await api('POST', `/api/v1/teams/${encodeURIComponent(team)}/virtual-keys`, {
+        const payload = {
           member_id: rootEl.querySelector('#vkMember').value,
           display_name: rootEl.querySelector('#vkDisplayName').value.trim(),
           allowed_models: models.length ? models : ['*'],
           allowed_routes: ['*'],
-        });
+        };
+        if (roleFlags().canManageMembers) {
+          const parsedBudget = parseBudgetUSDToMicros(rootEl.querySelector('#vkBudgetUSD').value);
+          if (!parsedBudget.ok) return showToast(parsedBudget.error, 'err');
+          if (parsedBudget.micros) payload.lifetime_budget_micros = parsedBudget.micros;
+        }
+        const res = await api('POST', `/api/v1/teams/${encodeURIComponent(team)}/virtual-keys`, payload);
+        rootEl.querySelector('#vkBudgetUSD').value = '';
         const recModel = models[0] && models[0] !== '*' ? models[0] : state.providers[0]?.models?.[0] || 'deepseek-chat';
         let effectiveBase = state.dataPlaneBase;
         const checkedPaths = Array.from(rootEl.querySelectorAll('#vkProviderChecks input[type="checkbox"][data-team-path]:checked')).map((cb) => cb.getAttribute('data-team-path')).filter(Boolean);
@@ -259,6 +283,21 @@ export function createTeamsTab({ onNavigate, onRefreshBootstrap, onRefreshMyKeys
         rootEl.querySelector('#vkOnceCurl').textContent = buildClientSnippet('curl', { baseURL: effectiveBase, token: res.token, model: recModel });
         state.lastIssuedVK = { token: res.token, team: checkedPaths.length > 0 ? team : '', model: recModel };
         showToast('VirtualKey 签发成功');
+        await onTeamSelectionChanged('vkTeam');
+        await onRefreshMyKeys();
+      } else if (act === 'editBudget') {
+        const vk = cachedTeamVKs.find((x) => x.key_id === btn.dataset.id);
+        const res = await promptBudgetModal({
+          keyID: btn.dataset.id,
+          displayName: vk ? vk.display_name : '',
+          currentLimitMicros: vk ? vk.lifetime_budget_micros : null,
+          usedMicros: vk ? vk.used_budget_micros : null,
+        });
+        if (!res.confirmed) return;
+        await api('PATCH', `/api/v1/teams/${encodeURIComponent(btn.dataset.team)}/virtual-keys/${encodeURIComponent(btn.dataset.id)}`, {
+          lifetime_budget_micros: res.micros,
+        });
+        showToast(res.micros > 0 ? '已更新虚拟密钥终身金额上限' : '已取消该虚拟密钥金额上限');
         await onTeamSelectionChanged('vkTeam');
         await onRefreshMyKeys();
       } else if (act === 'toggleVK') {
@@ -291,6 +330,7 @@ export function createTeamsTab({ onNavigate, onRefreshBootstrap, onRefreshMyKeys
     rootEl.querySelector('#vkBatchPanel').classList.toggle('hidden', !f.canManageMembers);
     rootEl.querySelector('#teamCreateRow').classList.toggle('hidden', !f.isAdmin);
     rootEl.querySelector('#vkCreateBar').classList.toggle('hidden', !f.canWriteVK);
+    rootEl.querySelector('#vkBudgetField').classList.toggle('hidden', !f.canManageMembers);
     const teamOpts = state.teams.map((t) => `<option value="${esc(t.team_id)}">${esc(t.team_id)} (${esc(t.display_name)})</option>`).join('');
     const adminTeams = state.teams.filter((t) => f.isAdmin || ['ROLE_OWNER', 'ROLE_ADMIN'].includes((state.me.team_roles || {})[t.team_id]));
     ['selTeam', 'vkTeam'].forEach((id) => {

@@ -543,7 +543,7 @@ func queryVirtualKeys(ctx context.Context, q queryable, teamID string, includeDi
 		SELECT key_id, display_name, team_id, member_id, status, verifier_algorithm, verifier_version,
 		       verifier_secret_name, verifier_digest, COALESCE(token_key_id,''), token_nonce, token_ciphertext,
 		       allowed_models, allowed_routes,
-		       rate_limit_policies, COALESCE(priority_override,''),
+		       rate_limit_policies, COALESCE(priority_override,''), lifetime_budget_micros,
 		       expires_at, version, created_at, updated_at
 		FROM virtual_keys`
 	if teamID != "" {
@@ -561,12 +561,13 @@ func queryVirtualKeys(ctx context.Context, q queryable, teamID string, includeDi
 		var digest, tokNonce, tokCT []byte
 		var tokKeyID string
 		var exp sql.NullTime
+		var lifetimeBudget sql.NullInt64
 		var allowedModels, allowedRoutes, rlPols pgTextArray
 		if err := rows.Scan(&vk.KeyID, &vk.DisplayName, &vk.TeamID, &vk.MemberID, &vk.Status,
 			&vk.VerifierAlgorithm, &vk.VerifierVersion, &vk.VerifierSecretName, &digest,
 			&tokKeyID, &tokNonce, &tokCT,
 			&allowedModels, &allowedRoutes,
-			&rlPols, &vk.PriorityOverride,
+			&rlPols, &vk.PriorityOverride, &lifetimeBudget,
 			&exp, &vk.Version, &vk.CreatedAt, &vk.UpdatedAt); err != nil {
 			return nil, err
 		}
@@ -574,6 +575,10 @@ func queryVirtualKeys(ctx context.Context, q queryable, teamID string, includeDi
 		vk.AllowedRoutes = []string(allowedRoutes)
 		vk.RateLimitPolicies = []string(rlPols)
 		vk.HasTokenVault = len(tokCT) > 0
+		if lifetimeBudget.Valid && lifetimeBudget.Int64 > 0 {
+			v := uint64(lifetimeBudget.Int64)
+			vk.LifetimeBudgetMicros = &v
+		}
 		if includeDigest {
 			vk.VerifierDigest = digest
 		}
@@ -593,24 +598,29 @@ func (s *Store) ListVirtualKeys(ctx context.Context, teamID string) ([]domain.Vi
 func (s *Store) GetVirtualKey(ctx context.Context, keyID string) (*domain.VirtualKey, error) {
 	var vk domain.VirtualKey
 	var exp sql.NullTime
+	var lifetimeBudget sql.NullInt64
 	var allowedModels, allowedRoutes, rlPols pgTextArray
 	err := s.db.QueryRowContext(ctx, `
 		SELECT key_id, display_name, team_id, member_id, status, verifier_algorithm, verifier_version,
 		       verifier_secret_name, verifier_digest, COALESCE(token_key_id,''), token_nonce, token_ciphertext,
 		       allowed_models, allowed_routes,
-		       rate_limit_policies, COALESCE(priority_override,''),
+		       rate_limit_policies, COALESCE(priority_override,''), lifetime_budget_micros,
 		       expires_at, version, created_at, updated_at
 		FROM virtual_keys WHERE key_id = $1
 	`, keyID).Scan(&vk.KeyID, &vk.DisplayName, &vk.TeamID, &vk.MemberID, &vk.Status,
 		&vk.VerifierAlgorithm, &vk.VerifierVersion, &vk.VerifierSecretName, &vk.VerifierDigest,
 		&vk.TokenKeyID, &vk.TokenNonce, &vk.TokenCiphertext,
 		&allowedModels, &allowedRoutes,
-		&rlPols, &vk.PriorityOverride,
+		&rlPols, &vk.PriorityOverride, &lifetimeBudget,
 		&exp, &vk.Version, &vk.CreatedAt, &vk.UpdatedAt)
 	vk.AllowedModels = []string(allowedModels)
 	vk.AllowedRoutes = []string(allowedRoutes)
 	vk.RateLimitPolicies = []string(rlPols)
 	vk.HasTokenVault = len(vk.TokenCiphertext) > 0
+	if lifetimeBudget.Valid && lifetimeBudget.Int64 > 0 {
+		v := uint64(lifetimeBudget.Int64)
+		vk.LifetimeBudgetMicros = &v
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, store.ErrNotFound
 	}
@@ -642,8 +652,8 @@ func (s *Store) UpsertVirtualKey(ctx context.Context, vk domain.VirtualKey, acto
 		INSERT INTO virtual_keys (
 			key_id, display_name, team_id, member_id, status, verifier_algorithm, verifier_version,
 			verifier_secret_name, verifier_digest, token_key_id, token_nonce, token_ciphertext,
-			allowed_models, allowed_routes, rate_limit_policies, priority_override, expires_at, version
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,1)
+			allowed_models, allowed_routes, rate_limit_policies, priority_override, lifetime_budget_micros, expires_at, version
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,1)
 		ON CONFLICT (key_id) DO UPDATE SET
 			display_name = EXCLUDED.display_name,
 			status = EXCLUDED.status,
@@ -658,6 +668,7 @@ func (s *Store) UpsertVirtualKey(ctx context.Context, vk domain.VirtualKey, acto
 			allowed_routes = EXCLUDED.allowed_routes,
 			rate_limit_policies = EXCLUDED.rate_limit_policies,
 			priority_override = EXCLUDED.priority_override,
+			lifetime_budget_micros = EXCLUDED.lifetime_budget_micros,
 			expires_at = EXCLUDED.expires_at,
 			version = virtual_keys.version + 1,
 			updated_at = NOW()
@@ -665,7 +676,7 @@ func (s *Store) UpsertVirtualKey(ctx context.Context, vk domain.VirtualKey, acto
 	`, vk.KeyID, vk.DisplayName, vk.TeamID, vk.MemberID, vk.Status, vk.VerifierAlgorithm, vk.VerifierVersion,
 		vk.VerifierSecretName, vk.VerifierDigest, vk.TokenKeyID, vk.TokenNonce, vk.TokenCiphertext,
 		nonNilStrings(vk.AllowedModels), nonNilStrings(vk.AllowedRoutes),
-		nonNilStrings(vk.RateLimitPolicies), vk.PriorityOverride, vk.ExpiresAt).
+		nonNilStrings(vk.RateLimitPolicies), vk.PriorityOverride, vk.LifetimeBudgetMicros, vk.ExpiresAt).
 		Scan(&vk.Version, &vk.CreatedAt, &vk.UpdatedAt, &vk.HasTokenVault)
 	if err != nil {
 		return nil, err
@@ -2300,9 +2311,9 @@ func (s *Store) RollbackToRevision(ctx context.Context, revision int64, actor st
 			continue
 		}
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO virtual_keys (key_id, display_name, team_id, member_id, status, verifier_algorithm, verifier_version, verifier_secret_name, verifier_digest, allowed_models, allowed_routes, rate_limit_policies, priority_override, expires_at, version)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
-		`, vk.KeyID, vk.DisplayName, vk.TeamID, vk.MemberID, vk.Status, vk.VerifierAlgorithm, vk.VerifierVersion, vk.VerifierSecretName, digest, nonNilStrings(vk.AllowedModels), nonNilStrings(vk.AllowedRoutes), nonNilStrings(vk.RateLimitPolicies), vk.PriorityOverride, vk.ExpiresAt, max(int64(1), vk.Version)); err != nil {
+			INSERT INTO virtual_keys (key_id, display_name, team_id, member_id, status, verifier_algorithm, verifier_version, verifier_secret_name, verifier_digest, allowed_models, allowed_routes, rate_limit_policies, priority_override, lifetime_budget_micros, expires_at, version)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+		`, vk.KeyID, vk.DisplayName, vk.TeamID, vk.MemberID, vk.Status, vk.VerifierAlgorithm, vk.VerifierVersion, vk.VerifierSecretName, digest, nonNilStrings(vk.AllowedModels), nonNilStrings(vk.AllowedRoutes), nonNilStrings(vk.RateLimitPolicies), vk.PriorityOverride, vk.LifetimeBudgetMicros, vk.ExpiresAt, max(int64(1), vk.Version)); err != nil {
 			return 0, err
 		}
 	}

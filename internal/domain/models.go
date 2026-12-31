@@ -95,11 +95,14 @@ type VirtualKey struct {
 	TokenNonce         []byte     `json:"-"` // AES-256-GCM nonce (never serialized)
 	TokenCiphertext    []byte     `json:"-"` // AES-256-GCM ciphertext (never serialized)
 	HasTokenVault      bool       `json:"has_token_vault,omitempty"`
-	AllowedModels      []string   `json:"allowed_models"`
-	AllowedRoutes      []string   `json:"allowed_routes"`
-	RateLimitPolicies  []string   `json:"rate_limit_policies,omitempty"`
-	PriorityOverride   string     `json:"priority_override,omitempty"`
-	ExpiresAt          *time.Time `json:"expires_at,omitempty"`
+	AllowedModels         []string   `json:"allowed_models"`
+	AllowedRoutes         []string   `json:"allowed_routes"`
+	RateLimitPolicies     []string   `json:"rate_limit_policies,omitempty"`
+	PriorityOverride      string     `json:"priority_override,omitempty"`
+	LifetimeBudgetMicros  *uint64    `json:"lifetime_budget_micros,omitempty"`
+	UsedBudgetMicros      *int64     `json:"used_budget_micros,omitempty"`
+	RemainingBudgetMicros *int64     `json:"remaining_budget_micros,omitempty"`
+	ExpiresAt             *time.Time `json:"expires_at,omitempty"`
 	Version            int64      `json:"version"`
 	CreatedAt          time.Time  `json:"created_at"`
 	UpdatedAt          time.Time  `json:"updated_at"`

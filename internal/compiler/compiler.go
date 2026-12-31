@@ -292,8 +292,15 @@ func (c *Compiler) CompileForGrant(grant *domain.NodeGrant, bundle *domain.FullC
 		}
 	}
 
-	// 4b. PricingCatalog xDS root resource ("pricing/default") when configured or when AI quotas/teams exist.
-	if bundle.PricingCatalog != nil || c.pricing != nil || len(bundle.Teams) > 0 || len(bundle.QuotaPolicies) > 0 {
+	hasVKBudget := false
+	for _, vk := range bundle.VirtualKeys {
+		if vk.LifetimeBudgetMicros != nil && *vk.LifetimeBudgetMicros > 0 {
+			hasVKBudget = true
+			break
+		}
+	}
+	// 4b. PricingCatalog xDS root resource ("pricing/default") when configured or when AI quotas/teams/VK budgets exist.
+	if bundle.PricingCatalog != nil || c.pricing != nil || len(bundle.Teams) > 0 || len(bundle.QuotaPolicies) > 0 || hasVKBudget {
 		pbPricing := c.buildPricingCatalog(bundle)
 		if err := add(&aigwv1.Resource{
 			Key:  xds.PricingCatalogKey("default"),
@@ -378,10 +385,11 @@ func (c *Compiler) CompileForGrant(grant *domain.NodeGrant, bundle *domain.FullC
 				SecretName: vk.VerifierSecretName,
 				Digest:     append([]byte(nil), vk.VerifierDigest...),
 			},
-			AllowedModels:     append([]string(nil), vk.AllowedModels...),
-			AllowedRoutes:     append([]string(nil), vk.AllowedRoutes...),
-			RateLimitPolicies: append([]string(nil), vk.RateLimitPolicies...),
-			PriorityOverride:  parseCompilerPriority(vk.PriorityOverride),
+			AllowedModels:        append([]string(nil), vk.AllowedModels...),
+			AllowedRoutes:        append([]string(nil), vk.AllowedRoutes...),
+			RateLimitPolicies:    append([]string(nil), vk.RateLimitPolicies...),
+			PriorityOverride:     parseCompilerPriority(vk.PriorityOverride),
+			LifetimeBudgetMicros: vk.LifetimeBudgetMicros,
 		}
 		if err := add(&aigwv1.Resource{
 			Key:  key,

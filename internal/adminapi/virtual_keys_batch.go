@@ -58,10 +58,11 @@ func (s *Server) unsealVirtualKeyToken(vk *domain.VirtualKey) (string, error) {
 type batchIssueVKRequest struct {
 	ProviderPools      []string `json:"provider_pools"`
 	DisplayNamePrefix  string   `json:"display_name_prefix"`
-	AllowedModels      []string `json:"allowed_models"`
-	AllowedRoutes      []string `json:"allowed_routes"`
-	RateLimitPolicies  []string `json:"rate_limit_policies"`
-	VerifierSecretName string   `json:"verifier_secret_name"`
+	AllowedModels        []string `json:"allowed_models"`
+	AllowedRoutes        []string `json:"allowed_routes"`
+	RateLimitPolicies    []string `json:"rate_limit_policies"`
+	LifetimeBudgetMicros *uint64  `json:"lifetime_budget_micros"`
+	VerifierSecretName   string   `json:"verifier_secret_name"`
 	SkipExisting       *bool    `json:"skip_existing"`
 	IncludeRoles       []string `json:"include_roles"`
 }
@@ -270,20 +271,26 @@ func (s *Server) handleBatchIssueVirtualKeys(w http.ResponseWriter, r *http.Requ
 			writeErr(w, http.StatusInternalServerError, "token_gen_failed", err.Error())
 			return
 		}
+		var batchBudget *uint64
+		if req.LifetimeBudgetMicros != nil && *req.LifetimeBudgetMicros > 0 {
+			v := *req.LifetimeBudgetMicros
+			batchBudget = &v
+		}
 		vk := domain.VirtualKey{
-			KeyID:              keyID,
-			DisplayName:        displayName,
-			TeamID:             teamID,
-			MemberID:           m.MemberID,
-			Status:             "STATUS_ACTIVE",
-			VerifierAlgorithm:  "ALGORITHM_HMAC_SHA256",
-			VerifierVersion:    1,
-			VerifierSecretName: req.VerifierSecretName,
-			VerifierDigest:     crypto.ComputeVirtualKeyDigest(hmacKey, rawToken),
-			AllowedModels:      append([]string(nil), allowedModels...),
-			AllowedRoutes:      append([]string(nil), allowedRoutes...),
-			RateLimitPolicies:  cleanNonEmpty(req.RateLimitPolicies),
-			Token:              rawToken,
+			KeyID:                keyID,
+			DisplayName:          displayName,
+			TeamID:               teamID,
+			MemberID:             m.MemberID,
+			Status:               "STATUS_ACTIVE",
+			VerifierAlgorithm:    "ALGORITHM_HMAC_SHA256",
+			VerifierVersion:      1,
+			VerifierSecretName:   req.VerifierSecretName,
+			VerifierDigest:       crypto.ComputeVirtualKeyDigest(hmacKey, rawToken),
+			AllowedModels:        append([]string(nil), allowedModels...),
+			AllowedRoutes:        append([]string(nil), allowedRoutes...),
+			RateLimitPolicies:    cleanNonEmpty(req.RateLimitPolicies),
+			LifetimeBudgetMicros: batchBudget,
+			Token:                rawToken,
 		}
 		if err := s.sealVirtualKeyToken(&vk, rawToken); err != nil {
 			writeErr(w, http.StatusInternalServerError, "token_seal_failed", err.Error())
@@ -401,9 +408,12 @@ type MyVirtualKeyView struct {
 	AllowedRoutes    []string  `json:"allowed_routes"`
 	EffectiveModels  []string  `json:"effective_models"`
 	BaseURLPath      string    `json:"base_url_path"`
-	RecommendedModel  string    `json:"recommended_model"`
-	RateLimitPolicies []string  `json:"rate_limit_policies,omitempty"`
-	CreatedAt         time.Time `json:"created_at"`
+	RecommendedModel      string    `json:"recommended_model"`
+	RateLimitPolicies     []string  `json:"rate_limit_policies,omitempty"`
+	LifetimeBudgetMicros  *uint64   `json:"lifetime_budget_micros,omitempty"`
+	UsedBudgetMicros      *int64    `json:"used_budget_micros,omitempty"`
+	RemainingBudgetMicros *int64    `json:"remaining_budget_micros,omitempty"`
+	CreatedAt             time.Time `json:"created_at"`
 	UpdatedAt        time.Time `json:"updated_at"`
 }
 
@@ -567,25 +577,29 @@ func (s *Server) handleListMyVirtualKeys(w http.ResponseWriter, r *http.Request)
 			if teamName == "" {
 				teamName = team.TeamID
 			}
+			usedPtr, remPtr := s.readVKLifetimeBudgetUsage(ctx, vk.KeyID, vk.LifetimeBudgetMicros)
 			out = append(out, MyVirtualKeyView{
-				KeyID:            vk.KeyID,
-				DisplayName:      vk.DisplayName,
-				TeamID:           vk.TeamID,
-				TeamName:         teamName,
-				MemberID:         vk.MemberID,
-				Role:             mem.Role,
-				Status:           vk.Status,
-				MaskedToken:      vk.KeyID + ".••••••••••••",
-				HasTokenVault:    vk.HasTokenVault,
-				CanRotate:        canRotate,
-				AllowedModels:    vk.AllowedModels,
-				AllowedRoutes:    vk.AllowedRoutes,
-				EffectiveModels:  effModels,
-				BaseURLPath:      basePath,
-				RecommendedModel:  recModel,
-				RateLimitPolicies: vk.RateLimitPolicies,
-				CreatedAt:         vk.CreatedAt,
-				UpdatedAt:        vk.UpdatedAt,
+				KeyID:                 vk.KeyID,
+				DisplayName:           vk.DisplayName,
+				TeamID:                vk.TeamID,
+				TeamName:              teamName,
+				MemberID:              vk.MemberID,
+				Role:                  mem.Role,
+				Status:                vk.Status,
+				MaskedToken:           vk.KeyID + ".••••••••••••",
+				HasTokenVault:         vk.HasTokenVault,
+				CanRotate:             canRotate,
+				AllowedModels:         vk.AllowedModels,
+				AllowedRoutes:         vk.AllowedRoutes,
+				EffectiveModels:       effModels,
+				BaseURLPath:           basePath,
+				RecommendedModel:      recModel,
+				RateLimitPolicies:     vk.RateLimitPolicies,
+				LifetimeBudgetMicros:  vk.LifetimeBudgetMicros,
+				UsedBudgetMicros:      usedPtr,
+				RemainingBudgetMicros: remPtr,
+				CreatedAt:             vk.CreatedAt,
+				UpdatedAt:             vk.UpdatedAt,
 			})
 		}
 	}

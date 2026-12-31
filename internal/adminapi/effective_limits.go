@@ -257,6 +257,8 @@ func (s *Server) handleGetVirtualKeyEffectiveLimits(w http.ResponseWriter, r *ht
 			period := aigw.PeriodDaily
 			if strings.EqualFold(q.Period, "PERIOD_MONTHLY") {
 				period = aigw.PeriodMonthly
+			} else if strings.EqualFold(q.Period, "PERIOD_LIFETIME") {
+				period = aigw.PeriodLifetime
 			}
 			unit := aigw.UnitTokens
 			if strings.EqualFold(q.Unit, "UNIT_MICROS") {
@@ -310,10 +312,81 @@ func (s *Server) handleGetVirtualKeyEffectiveLimits(w http.ResponseWriter, r *ht
 		appendQuota("team_member", policy.LayerMember, stableMemberID, member.QuotaPolicies)
 	}
 	appendRL("virtual_key", policy.LayerKey, vk.KeyID, vk.RateLimitPolicies)
+	if vk.LifetimeBudgetMicros != nil && *vk.LifetimeBudgetMicros > 0 {
+		curr := s.activeBaseCurrency()
+		key := policy.QuotaLedgerKey(policy.LayerKey, vk.KeyID, aigw.UnitMicros, curr, aigw.PeriodLifetime, "UTC", "lifetime")
+		item := EffectiveLimitItem{
+			Layer:           "virtual_key",
+			Subject:         vk.KeyID,
+			PolicyName:      "vk-lifetime/" + vk.KeyID,
+			Kind:            "quota",
+			EnforcementMode: "ENFORCE",
+			Limit:           *vk.LifetimeBudgetMicros,
+			Unit:            "UNIT_MICROS",
+			Currency:        curr,
+			Period:          "PERIOD_LIFETIME",
+			Timezone:        "UTC",
+			RedisKey:        key,
+		}
+		if curPtr, ok := readCounter(r.Context(), key); ok && curPtr != nil {
+			rem := int64(*vk.LifetimeBudgetMicros) - *curPtr
+			if rem < 0 {
+				rem = 0
+			}
+			item.CurrentUsage = curPtr
+			item.Remaining = &rem
+		}
+		resp.Limits = append(resp.Limits, item)
+	}
 
 	resp.RedisLive = redisOK
 	resp.RedisError = redisErr
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) activeBaseCurrency() string {
+	return aigw.DefaultBaseCurrency
+}
+
+func (s *Server) readVKLifetimeBudgetUsage(ctx context.Context, keyID string, limit *uint64) (used *int64, remaining *int64) {
+	if limit == nil || *limit == 0 || s.opts.RedisRO == nil {
+		return nil, nil
+	}
+	curr := s.activeBaseCurrency()
+	key := policy.QuotaLedgerKey(policy.LayerKey, keyID, aigw.UnitMicros, curr, aigw.PeriodLifetime, "UTC", "lifetime")
+	v, _, err := s.opts.RedisRO.GetInt64(ctx, key)
+	if err != nil {
+		return nil, nil
+	}
+	rem := int64(*limit) - v
+	if rem < 0 {
+		rem = 0
+	}
+	return &v, &rem
+}
+
+func (s *Server) enrichVirtualKeysBudget(ctx context.Context, items []domain.VirtualKey) {
+	if s.opts.RedisRO == nil || len(items) == 0 {
+		return
+	}
+	curr := s.activeBaseCurrency()
+	for i := range items {
+		lim := items[i].LifetimeBudgetMicros
+		if lim == nil || *lim == 0 {
+			continue
+		}
+		key := policy.QuotaLedgerKey(policy.LayerKey, items[i].KeyID, aigw.UnitMicros, curr, aigw.PeriodLifetime, "UTC", "lifetime")
+		v, _, err := s.opts.RedisRO.GetInt64(ctx, key)
+		if err != nil {
+			return
+		}
+		rem := int64(*lim) - v
+		if rem < 0 {
+			rem = 0
+		}
+		items[i].UsedBudgetMicros = &v
+		items[i].RemainingBudgetMicros = &rem
+	}
 }
 
 func normalizeModeLabel(mode string) string {

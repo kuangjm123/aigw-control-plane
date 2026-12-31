@@ -1,7 +1,7 @@
 // Personal VirtualKey Vault Tab — supports partial card updates, reveal/copy, and instant Playground/WebChat launch.
 
 import { api } from '../core/api.js';
-import { buildClientSnippet, esc, formatNumber, fullDPBaseForPath } from '../core/format.js';
+import { buildClientSnippet, esc, formatBudgetStatus, formatNumber, fullDPBaseForPath } from '../core/format.js';
 import { dedupeRequest, notify, state } from '../core/store.js';
 import { icon } from '../ui/icons.js';
 import { confirmModal } from '../ui/modal.js';
@@ -209,6 +209,7 @@ export function createMyKeysTab({ onNavigate }) {
         const isExpanded = expandedModelCards.has(k.key_id);
         const visibleModels = isExpanded ? models : models.slice(0, 6);
         const extraCount = models.length - visibleModels.length;
+        const budget = formatBudgetStatus(k.used_budget_micros, k.lifetime_budget_micros);
 
         return `<article class="myvk-card ${isActive ? '' : 'disabled'}" data-key-id="${esc(k.key_id)}">
           <div class="myvk-head">
@@ -258,6 +259,23 @@ export function createMyKeysTab({ onNavigate }) {
               ${icon('copy', 'icon-sm')} 复制地址
             </button>
           </div>
+
+          ${
+            budget.hasLimit
+              ? `<div class="myvk-kv">
+                  <div class="flex-1">
+                    <div class="myvk-kv-label">终身金额额度（花完即停，不按周期清零）</div>
+                    <div class="num">
+                      ${budget.usedText ? `已用 <strong>${esc(budget.usedText)}</strong> / ` : ''}上限 <strong>${esc(budget.limitText)}</strong>
+                      ${budget.remainingText ? ` · 剩余 <strong>${esc(budget.remainingText)}</strong>` : ''}
+                    </div>
+                  </div>
+                  <span class="badge ${budget.exhausted ? 'err' : budget.nearLimit ? 'warn' : 'ok'}">
+                    ${budget.exhausted ? '额度已耗尽' : budget.usedText ? `已用 ${budget.pct}%` : '已限额'}
+                  </span>
+                </div>`
+              : ''
+          }
 
           <div>
             <div class="myvk-kv-label">可用模型（路由: ${esc((k.allowed_routes || ['*']).join(', '))}）</div>

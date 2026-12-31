@@ -178,10 +178,11 @@ func (v *Validator) ValidateVirtualKey(ctx context.Context, vk domain.VirtualKey
 			SecretName: vk.VerifierSecretName,
 			Digest:     vk.VerifierDigest,
 		},
-		AllowedModels:     vk.AllowedModels,
-		AllowedRoutes:     vk.AllowedRoutes,
-		RateLimitPolicies: vk.RateLimitPolicies,
-		PriorityOverride:  parsePriority(vk.PriorityOverride),
+		AllowedModels:        vk.AllowedModels,
+		AllowedRoutes:        vk.AllowedRoutes,
+		RateLimitPolicies:    vk.RateLimitPolicies,
+		PriorityOverride:     parsePriority(vk.PriorityOverride),
+		LifetimeBudgetMicros: vk.LifetimeBudgetMicros,
 	}
 	if err := aigwv1.ValidateVirtualKeyConfig(pb); err != nil {
 		return err

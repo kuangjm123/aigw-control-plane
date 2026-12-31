@@ -6,10 +6,13 @@ import {
   canAccessRoleGate,
   computeRoleFlags,
   esc,
+  formatBudgetStatus,
+  formatBudgetUSDInput,
   formatDuration,
   formatNumber,
   formatSpendMicros,
   fullDPBaseForPath,
+  parseBudgetUSDToMicros,
   splitFirstKey,
   splitModelInput,
 } from '../static/js/core/format.js';
@@ -70,6 +73,32 @@ test('number, spend, duration, and base URL formatters', () => {
   assert.equal(formatDuration(420), '420ms');
   assert.equal(formatDuration(1520), '1.52s');
   assert.equal(fullDPBaseForPath('http://localhost:10080/v1', '/teams/ai/v1'), 'http://localhost:10080/teams/ai/v1');
+});
+
+test('virtual key lifetime budget USD parsing and status helpers', () => {
+  assert.deepEqual(parseBudgetUSDToMicros(''), { ok: true, micros: null });
+  assert.deepEqual(parseBudgetUSDToMicros('', { allowZeroClear: true }), { ok: true, micros: 0 });
+  assert.deepEqual(parseBudgetUSDToMicros('0', { allowZeroClear: true }), { ok: true, micros: 0 });
+  assert.equal(parseBudgetUSDToMicros('0').ok, false);
+  assert.equal(parseBudgetUSDToMicros('-5').ok, false);
+  assert.deepEqual(parseBudgetUSDToMicros('12.5'), { ok: true, micros: 12_500_000 });
+  assert.equal(formatBudgetUSDInput(12_500_000), '12.5');
+  assert.equal(formatBudgetUSDInput(0), '');
+
+  const unlimited = formatBudgetStatus(null, null);
+  assert.equal(unlimited.hasLimit, false);
+  assert.equal(unlimited.limitText, '不限');
+
+  const active = formatBudgetStatus(3_500_000, 10_000_000);
+  assert.equal(active.hasLimit, true);
+  assert.equal(active.exhausted, false);
+  assert.equal(active.nearLimit, false);
+  assert.equal(active.pct, 35);
+  assert.equal(active.remainingText, '$6.500');
+
+  const exhausted = formatBudgetStatus(10_000_000, 10_000_000);
+  assert.equal(exhausted.exhausted, true);
+  assert.equal(exhausted.pct, 100);
 });
 
 test('buildClientSnippet generates curl, python, and node snippets', () => {

@@ -72,6 +72,60 @@ export function formatSpendMicros(micros) {
   return '$' + usd.toFixed(4);
 }
 
+export function parseBudgetUSDToMicros(raw, { allowZeroClear = false } = {}) {
+  const s = String(raw ?? '').trim();
+  if (s === '') {
+    return { ok: true, micros: allowZeroClear ? 0 : null };
+  }
+  const num = Number(s);
+  if (!Number.isFinite(num) || num < 0) {
+    return { ok: false, micros: null, error: '金额上限必须为合法的非负数字（单位 USD）' };
+  }
+  if (num === 0) {
+    if (allowZeroClear) return { ok: true, micros: 0 };
+    return { ok: false, micros: null, error: '金额上限必须大于 0（留空表示不限）' };
+  }
+  const micros = Math.round(num * 1_000_000);
+  if (micros <= 0) {
+    return { ok: false, micros: null, error: '金额上限不能小于 $0.000001' };
+  }
+  return { ok: true, micros };
+}
+
+export function formatBudgetUSDInput(micros) {
+  const v = Number(micros || 0);
+  if (!Number.isFinite(v) || v <= 0) return '';
+  return (v / 1_000_000).toFixed(6).replace(/\.?0+$/, '');
+}
+
+export function formatBudgetStatus(usedMicros, limitMicros) {
+  const limit = Number(limitMicros || 0);
+  if (!Number.isFinite(limit) || limit <= 0) {
+    return {
+      hasLimit: false,
+      exhausted: false,
+      nearLimit: false,
+      limitText: '不限',
+      usedText: '',
+      remainingText: '',
+      pct: 0,
+    };
+  }
+  const hasUsed = usedMicros !== null && usedMicros !== undefined && Number.isFinite(Number(usedMicros));
+  const used = hasUsed ? Math.max(0, Number(usedMicros)) : null;
+  const remaining = used !== null ? Math.max(0, limit - used) : null;
+  const pct = used !== null ? Math.min(100, Math.round((used / limit) * 100)) : 0;
+  return {
+    hasLimit: true,
+    exhausted: remaining !== null && remaining <= 0,
+    nearLimit: remaining !== null && remaining > 0 && pct >= 80,
+    limitText: formatSpendMicros(limit),
+    usedText: used !== null ? formatSpendMicros(used) : '',
+    remainingText: remaining !== null ? formatSpendMicros(remaining) : '',
+    pct,
+  };
+}
+
 export function formatDuration(ms) {
   const v = Number(ms || 0);
   if (!Number.isFinite(v) || v <= 0) return '0ms';
